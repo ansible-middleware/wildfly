@@ -9,18 +9,6 @@ This changelog describes changes after version 0.0.7.
 v1.6.1-devel
 ============
 
-Minor Changes
--------------
-
-- AMW-669 Update WildFly version to 42.0.0.Final in the collection `#420 <https://github.com/ansible-middleware/wildfly/pull/420>`_
-
-Bugfixes
---------
-
-- AMW-670 WildFly download base URL is reading wrong `#421 <https://github.com/ansible-middleware/wildfly/pull/421>`_
-- Fix JAVA_HOME detection on Debian 12 `#417 <https://github.com/ansible-middleware/wildfly/pull/417>`_
-- Fix iproute package name on Debian-based systems `#416 <https://github.com/ansible-middleware/wildfly/pull/416>`_
-
 v1.6.0
 ======
 

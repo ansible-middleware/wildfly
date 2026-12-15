@@ -21,6 +21,10 @@ argument_specs:
                 default: "8443"
                 description: "Server HTTPS port"
                 type: "str"
+            wildfly_validation_validate_certs:
+                default: false
+                description: "Validate the TLS certificate when checking the HTTPS web connector"
+                type: "bool"
             wildfly_validation_version:
                 default: "42.0.0.Final"
                 description: "WildFly version to install"

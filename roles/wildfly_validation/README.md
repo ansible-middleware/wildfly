@@ -17,6 +17,7 @@ Role Defaults
 |`wildfly_validation_home`| WildFly installation directory (WILDFLY_HOME) | `{{ wildfly_validation_install_workdir }}wildfly-{{ wildfly_validation_version }}/` |
 |`wildfly_validation_http_port`| Port to verify the WildFly server is listening to requests | 8080 |
 |`wildfly_validation_controller_port`| Port to use to verify CLI connection to the WildFly server | 9990 |
+|`wildfly_validation_validate_certs`| Validate the TLS certificate when checking the HTTPS web connector | `false` |
 
 
 Role Variables

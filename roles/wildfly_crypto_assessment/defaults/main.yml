@@ -1,0 +1,42 @@
+---
+# Target instance
+wildfly_crypto_assessment_version: "{{ wildfly_version | default('42.0.0.Final') }}"
+wildfly_crypto_assessment_install_workdir: "{{ wildfly_install_workdir | default('/opt/wildfly/') }}"
+wildfly_crypto_assessment_home: "{{ wildfly_crypto_assessment_install_workdir }}wildfly-{{ wildfly_crypto_assessment_version }}/"
+wildfly_crypto_assessment_instance_name: "{{ wildfly_instance_name | default('wildfly') }}"
+wildfly_crypto_assessment_requires_become: "{{ wildfly_requires_become | default(true) }}"
+
+# Management interface used to read the runtime configuration
+wildfly_crypto_assessment_jboss_cli_controller_host: 'localhost'
+wildfly_crypto_assessment_jboss_cli_controller_port: 9990
+wildfly_crypto_assessment_port_range_offset: 0
+wildfly_crypto_assessment_jboss_cli_timeout: 30
+# Raw management model output contains clear-text credential references;
+# keep it out of the Ansible output unless debugging.
+wildfly_crypto_assessment_no_log: true
+wildfly_crypto_assessment_max_aliases: 500
+
+# JDK discovery; when empty, java.home is read from the running server, then from
+# the systemd environment file, then from the java binary on the PATH.
+wildfly_crypto_assessment_java_home: ''
+wildfly_crypto_assessment_sysconfig_file: "/etc/sysconfig/{{ wildfly_crypto_assessment_instance_name }}.conf"
+
+# Live TLS handshake probes (requires the openssl binary on the target host)
+wildfly_crypto_assessment_probe_enabled: true
+wildfly_crypto_assessment_probe_timeout: 10
+wildfly_crypto_assessment_probe_hybrid_group: 'X25519MLKEM768'
+wildfly_crypto_assessment_extra_endpoints: []
+
+# Gap analysis thresholds
+wildfly_crypto_assessment_cert_expiry_warning_days: 90
+wildfly_crypto_assessment_min_rsa_key_size: 3072
+wildfly_crypto_assessment_min_ec_key_size: 384
+wildfly_crypto_assessment_cnsa2_deadline: '2033-01-01'
+
+# Reports written on the controller
+wildfly_crypto_assessment_report_enabled: true
+wildfly_crypto_assessment_report_dir: "{{ lookup('env', 'PWD') }}/crypto_assessment"
+wildfly_crypto_assessment_report_formats:
+  - json
+  - markdown
+  - cbom

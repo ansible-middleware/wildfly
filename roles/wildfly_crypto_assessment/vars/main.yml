@@ -1,0 +1,67 @@
+---
+wildfly_crypto_assessment_schema_version: '1.0'
+
+# Effective management port
+wildfly_crypto_assessment_controller_port: >-
+  {{ (wildfly_crypto_assessment_jboss_cli_controller_port | int) + (wildfly_crypto_assessment_port_range_offset | int) }}
+
+# Key exchange groups, normalized to lower case without '-' or '_'.
+# Taxonomy aligned with pqc.ansible: classical | hybrid | pqc_only
+wildfly_crypto_assessment_kex_hybrid:
+  - x25519mlkem768
+  - secp256r1mlkem768
+  - secp384r1mlkem1024
+  - x25519kyber768draft00
+  - x25519kyber768
+wildfly_crypto_assessment_kex_pqc_only:
+  - mlkem512
+  - mlkem768
+  - mlkem1024
+
+# JCA services whose presence means the JDK can do post-quantum crypto at API level
+wildfly_crypto_assessment_jdk_pqc_service_pattern: '(?m)^\s+((?:KEM\.ML-KEM|Signature\.ML-DSA|Signature\.SLH-DSA|Signature\.HSS/LMS)[-\w/]*)\s*$'
+
+# Public key OIDs (hex DER fragments as rendered by the management model)
+wildfly_crypto_assessment_key_oids:
+  - { pattern: '2a:86:48:ce:3d:03:01:07', algorithm: 'EC', curve: 'P-256', size: 256 }
+  - { pattern: '2b:81:04:00:22', algorithm: 'EC', curve: 'P-384', size: 384 }
+  - { pattern: '2b:81:04:00:23', algorithm: 'EC', curve: 'P-521', size: 521 }
+  - { pattern: '06:03:2b:65:70', algorithm: 'Ed25519', curve: 'Ed25519', size: 256 }
+  - { pattern: '06:03:2b:65:71', algorithm: 'Ed448', curve: 'Ed448', size: 448 }
+  - { pattern: '60:86:48:01:65:03:04:03:11', algorithm: 'ML-DSA-44', curve: '', size: 0 }
+  - { pattern: '60:86:48:01:65:03:04:03:12', algorithm: 'ML-DSA-65', curve: '', size: 0 }
+  - { pattern: '60:86:48:01:65:03:04:03:13', algorithm: 'ML-DSA-87', curve: '', size: 0 }
+
+# Standards referenced in findings
+wildfly_crypto_assessment_standards:
+  fips203: 'NIST FIPS 203 (ML-KEM)'
+  fips204: 'NIST FIPS 204 (ML-DSA)'
+  fips205: 'NIST FIPS 205 (SLH-DSA)'
+  cnsa2: 'NSA CNSA 2.0'
+  sp800_52: 'NIST SP 800-52r2 (TLS)'
+  sp800_57: 'NIST SP 800-57 (key management)'
+
+# CycloneDX 1.6 CBOM algorithm metadata, keyed by normalized name (lower case, no '-', '_' or spaces).
+# nist_q = NIST post-quantum security category (0 = broken by a cryptographically relevant quantum computer).
+wildfly_crypto_assessment_cbom_algorithms:
+  x25519: { name: 'X25519', primitive: 'key-agree', curve: 'Curve25519', param: '255', classical: 128, nist_q: 0, functions: ['keygen'] }
+  x448: { name: 'X448', primitive: 'key-agree', curve: 'Curve448', param: '448', classical: 224, nist_q: 0, functions: ['keygen'] }
+  secp256r1: { name: 'ECDH-P-256', primitive: 'key-agree', curve: 'secp256r1', param: '256', classical: 128, nist_q: 0, functions: ['keygen'] }
+  prime256v1: { name: 'ECDH-P-256', primitive: 'key-agree', curve: 'secp256r1', param: '256', classical: 128, nist_q: 0, functions: ['keygen'] }
+  secp384r1: { name: 'ECDH-P-384', primitive: 'key-agree', curve: 'secp384r1', param: '384', classical: 192, nist_q: 0, functions: ['keygen'] }
+  secp521r1: { name: 'ECDH-P-521', primitive: 'key-agree', curve: 'secp521r1', param: '521', classical: 256, nist_q: 0, functions: ['keygen'] }
+  x25519mlkem768: { name: 'X25519MLKEM768', primitive: 'kem', curve: 'Curve25519', param: '768', classical: 128, nist_q: 3, functions: ['keygen', 'encapsulate', 'decapsulate'] }
+  secp256r1mlkem768: { name: 'SecP256r1MLKEM768', primitive: 'kem', curve: 'secp256r1', param: '768', classical: 128, nist_q: 3, functions: ['keygen', 'encapsulate', 'decapsulate'] }
+  secp384r1mlkem1024: { name: 'SecP384r1MLKEM1024', primitive: 'kem', curve: 'secp384r1', param: '1024', classical: 192, nist_q: 5, functions: ['keygen', 'encapsulate', 'decapsulate'] }
+  mlkem512: { name: 'ML-KEM-512', primitive: 'kem', curve: '', param: '512', classical: 128, nist_q: 1, functions: ['keygen', 'encapsulate', 'decapsulate'] }
+  mlkem768: { name: 'ML-KEM-768', primitive: 'kem', curve: '', param: '768', classical: 192, nist_q: 3, functions: ['keygen', 'encapsulate', 'decapsulate'] }
+  mlkem1024: { name: 'ML-KEM-1024', primitive: 'kem', curve: '', param: '1024', classical: 256, nist_q: 5, functions: ['keygen', 'encapsulate', 'decapsulate'] }
+  aes128gcm: { name: 'AES-128-GCM', primitive: 'ae', mode: 'gcm', curve: '', param: '128', classical: 128, nist_q: 1, functions: ['encrypt', 'decrypt', 'tag'] }
+  aes256gcm: { name: 'AES-256-GCM', primitive: 'ae', mode: 'gcm', curve: '', param: '256', classical: 256, nist_q: 5, functions: ['encrypt', 'decrypt', 'tag'] }
+  aes128cbc: { name: 'AES-128-CBC', primitive: 'block-cipher', mode: 'cbc', curve: '', param: '128', classical: 128, nist_q: 1, functions: ['encrypt', 'decrypt'] }
+  aes256cbc: { name: 'AES-256-CBC', primitive: 'block-cipher', mode: 'cbc', curve: '', param: '256', classical: 256, nist_q: 5, functions: ['encrypt', 'decrypt'] }
+  chacha20poly1305: { name: 'ChaCha20-Poly1305', primitive: 'ae', curve: '', param: '256', classical: 256, nist_q: 5, functions: ['encrypt', 'decrypt', 'tag'] }
+  sha256: { name: 'SHA-256', primitive: 'hash', curve: '', param: '256', classical: 128, nist_q: 2, functions: ['digest'] }
+  sha384: { name: 'SHA-384', primitive: 'hash', curve: '', param: '384', classical: 192, nist_q: 4, functions: ['digest'] }
+  sha512: { name: 'SHA-512', primitive: 'hash', curve: '', param: '512', classical: 256, nist_q: 5, functions: ['digest'] }
+  sha1: { name: 'SHA-1', primitive: 'hash', curve: '', param: '160', classical: 63, nist_q: 0, functions: ['digest'] }

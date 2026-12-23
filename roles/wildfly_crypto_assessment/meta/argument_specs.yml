@@ -1,0 +1,125 @@
+argument_specs:
+    main:
+        short_description: "Read-only cryptographic inventory and post-quantum readiness assessment"
+        description:
+            - "Collects TLS, certificate, key store, JDK and traffic path crypto configuration from a WildFly / JBoss EAP instance"
+            - "and produces a JSON inventory, a Markdown readiness report and a CycloneDX 1.6 CBOM with a gap analysis against FIPS 203/204/205 and CNSA 2.0."
+            - "The role never changes the target host."
+        options:
+            wildfly_crypto_assessment_version:
+                default: "42.0.0.Final"
+                description: "WildFly version, used to compute the default installation directory"
+                type: "str"
+            wildfly_crypto_assessment_install_workdir:
+                default: "/opt/wildfly/"
+                description: "Root directory of the installation"
+                type: "str"
+            wildfly_crypto_assessment_home:
+                default: "{{ wildfly_crypto_assessment_install_workdir }}wildfly-{{ wildfly_crypto_assessment_version }}/"
+                description: "WildFly installation directory (contains bin/jboss-cli.sh)"
+                type: "str"
+            wildfly_crypto_assessment_instance_name:
+                default: "wildfly"
+                description: "Instance name, used for the systemd environment file and report file names"
+                type: "str"
+            wildfly_crypto_assessment_requires_become:
+                default: true
+                description: "Whether reading the management model and key material requires privilege escalation"
+                type: "bool"
+            wildfly_crypto_assessment_jboss_cli_controller_host:
+                default: "localhost"
+                description: "Management interface host"
+                type: "str"
+            wildfly_crypto_assessment_jboss_cli_controller_port:
+                default: 9990
+                description: "Management interface port (before port offset)"
+                type: "int"
+            wildfly_crypto_assessment_port_range_offset:
+                default: 0
+                description: "Value of jboss.socket.binding.port-offset for the instance"
+                type: "int"
+            wildfly_crypto_assessment_jboss_cli_timeout:
+                default: 30
+                description: "Seconds jboss-cli waits for each management operation"
+                type: "int"
+            wildfly_crypto_assessment_no_log:
+                default: true
+                description: "Hide raw management model output, which contains clear-text credential references"
+                type: "bool"
+            wildfly_crypto_assessment_max_aliases:
+                default: 500
+                description: "Maximum number of entries inventoried per key store"
+                type: "int"
+            wildfly_crypto_assessment_java_home:
+                default: ""
+                description: "JDK to assess; when empty it is read from the running server, the systemd environment file or the PATH"
+                type: "str"
+            wildfly_crypto_assessment_sysconfig_file:
+                default: "/etc/sysconfig/{{ wildfly_crypto_assessment_instance_name }}.conf"
+                description: "Environment file written by wildfly_systemd (JAVA_HOME, JAVA_OPTS)"
+                type: "str"
+            wildfly_crypto_assessment_probe_enabled:
+                default: true
+                description: "Run openssl s_client handshakes from the target host against each TLS endpoint"
+                type: "bool"
+            wildfly_crypto_assessment_probe_timeout:
+                default: 10
+                description: "Seconds before a TLS probe is abandoned"
+                type: "int"
+            wildfly_crypto_assessment_probe_hybrid_group:
+                default: "X25519MLKEM768"
+                description: "Hybrid post-quantum group offered by the second probe (requires OpenSSL 3.5+ on the target)"
+                type: "str"
+            wildfly_crypto_assessment_extra_endpoints:
+                default: []
+                description: "Additional TLS endpoints to probe, list of dicts with name, host and port"
+                type: "list"
+                elements: "dict"
+            wildfly_crypto_assessment_cert_expiry_warning_days:
+                default: 90
+                description: "Report certificates expiring within this many days"
+                type: "int"
+            wildfly_crypto_assessment_min_rsa_key_size:
+                default: 3072
+                description: "Minimum RSA key size before a certificate is flagged (CNSA transitional guidance)"
+                type: "int"
+            wildfly_crypto_assessment_min_ec_key_size:
+                default: 384
+                description: "Minimum EC key size before a certificate is flagged (CNSA transitional guidance)"
+                type: "int"
+            wildfly_crypto_assessment_cnsa2_deadline:
+                default: "2033-01-01"
+                description: "Date after which classical certificates are flagged (CNSA 2.0 exclusive use for web servers and cloud services)"
+                type: "str"
+            wildfly_crypto_assessment_report_enabled:
+                default: true
+                description: "Write report files on the controller"
+                type: "bool"
+            wildfly_crypto_assessment_report_dir:
+                default: "{{ lookup('env', 'PWD') }}/crypto_assessment"
+                description: "Controller directory for report files"
+                type: "str"
+            wildfly_crypto_assessment_report_formats:
+                default: ['json', 'markdown', 'cbom']
+                description: "Report formats to write: json (inventory), markdown (readiness report), cbom (CycloneDX 1.6 CBOM)"
+                type: "list"
+                elements: "str"
+                choices: ['json', 'markdown', 'cbom']
+    downstream:
+        options:
+            eap_crypto_assessment_version:
+                default: "{{ eap_version | default('8.1.0') }}"
+                description: "Red Hat EAP version"
+                type: "str"
+            eap_crypto_assessment_install_workdir:
+                default: "{{ eap_install_workdir | default('/opt/jboss_eap/') }}"
+                description: "Root directory for EAP installation"
+                type: "str"
+            eap_crypto_assessment_home:
+                default: "{{ eap_crypto_assessment_install_workdir }}jboss-eap-{{ (eap_crypto_assessment_version.split('.'))[0:2] | join('.') }}/"
+                description: "Red Hat EAP installation path"
+                type: "str"
+            eap_crypto_assessment_instance_name:
+                default: "{{ eap_instance_name | default('jboss-eap') }}"
+                description: "EAP instance name"
+                type: "str"

@@ -1,0 +1,43 @@
+---
+- name: "Read system-wide crypto policy"
+  ansible.builtin.command: update-crypto-policies --show
+  register: wildfly_crypto_assessment_crypto_policy
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Read kernel FIPS mode"
+  ansible.builtin.command: cat /proc/sys/crypto/fips_enabled
+  register: wildfly_crypto_assessment_fips
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Read OpenSSL version and ML-KEM support"
+  ansible.builtin.shell: |
+    set -o pipefail
+    openssl version
+    openssl list -kem-algorithms 2>/dev/null | grep -ci 'ml-kem' || true
+  args:
+    executable: /bin/bash
+  register: wildfly_crypto_assessment_openssl
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Extract host inventory"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_platform:
+      hostname: "{{ inventory_hostname }}"
+      os: "{{ ansible_facts['distribution'] | default('unknown') }} {{ ansible_facts['distribution_version'] | default('') }}"
+      crypto_policy: >-
+        {{ wildfly_crypto_assessment_crypto_policy.stdout | trim
+        if wildfly_crypto_assessment_crypto_policy.rc | default(1) == 0 else 'unavailable' }}
+      fips_enabled: "{{ (wildfly_crypto_assessment_fips.stdout | default('0') | trim) == '1' }}"
+      openssl_available: "{{ wildfly_crypto_assessment_openssl.stdout | default('') is search('^OpenSSL') }}"
+      openssl_version: >-
+        {{ wildfly_crypto_assessment_openssl.stdout_lines[0]
+        if wildfly_crypto_assessment_openssl.stdout | default('') is search('^OpenSSL') else 'unavailable' }}
+      openssl_ml_kem: >-
+        {{ wildfly_crypto_assessment_openssl.stdout | default('') is search('^OpenSSL')
+        and (wildfly_crypto_assessment_openssl.stdout_lines | last | int(default=0)) > 0 }}

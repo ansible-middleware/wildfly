@@ -1,0 +1,89 @@
+---
+# Read-only cryptographic posture assessment of a WildFly / JBoss EAP instance.
+# Nothing on the target host is modified; every task reports "ok" and runs in check mode.
+- name: "Check arguments"
+  ansible.builtin.assert:
+    that:
+      - wildfly_crypto_assessment_home | length > 0
+      - wildfly_crypto_assessment_instance_name | length > 0
+      - wildfly_crypto_assessment_report_formats | difference(['json', 'markdown', 'cbom']) | length == 0
+    quiet: true
+    fail_msg: "wildfly_crypto_assessment_home and wildfly_crypto_assessment_instance_name are required; report formats must be a subset of json, markdown and cbom."
+
+- name: "Initialise assessment data"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_server: {}
+    wildfly_crypto_assessment_runtime_properties: {}
+    wildfly_crypto_assessment_tls_endpoints: []
+    wildfly_crypto_assessment_management: []
+    wildfly_crypto_assessment_keystores: []
+    wildfly_crypto_assessment_key_managers: []
+    wildfly_crypto_assessment_trust_managers: []
+    wildfly_crypto_assessment_ssl_contexts: []
+    wildfly_crypto_assessment_legacy_realms: []
+    wildfly_crypto_assessment_providers: {}
+    wildfly_crypto_assessment_certificates: []
+    wildfly_crypto_assessment_traffic_paths: []
+    wildfly_crypto_assessment_outbound_bindings: []
+
+- name: "Check whether the management interface is reachable"
+  ansible.builtin.wait_for:
+    host: "{{ wildfly_crypto_assessment_jboss_cli_controller_host }}"
+    port: "{{ wildfly_crypto_assessment_controller_port }}"
+    timeout: 5
+  register: wildfly_crypto_assessment_mgmt_reachable
+  failed_when: false
+
+- name: "Record server state"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_server_running: "{{ (wildfly_crypto_assessment_mgmt_reachable.msg | default('')) | length == 0 }}"
+
+- name: "Warn that only host-level checks will run"
+  ansible.builtin.debug:
+    msg: >-
+      Management interface {{ wildfly_crypto_assessment_jboss_cli_controller_host }}:{{ wildfly_crypto_assessment_controller_port }}
+      is not reachable; the server runtime configuration will not be assessed.
+  when: not wildfly_crypto_assessment_server_running
+
+- name: "Collect server runtime configuration"
+  ansible.builtin.include_tasks: runtime.yml
+  when: wildfly_crypto_assessment_server_running
+
+- name: "Collect JDK cryptography configuration"
+  ansible.builtin.include_tasks: jdk.yml
+
+- name: "Collect host cryptography configuration"
+  ansible.builtin.include_tasks: platform.yml
+
+- name: "Probe TLS endpoints"
+  ansible.builtin.include_tasks: probe.yml
+  when:
+    - wildfly_crypto_assessment_probe_enabled
+    - wildfly_crypto_assessment_tls_endpoints | length > 0
+
+- name: "Collect certificates from key stores"
+  ansible.builtin.include_tasks: certificates.yml
+  when:
+    - wildfly_crypto_assessment_server_running
+    - wildfly_crypto_assessment_keystores | selectattr('state', 'eq', 'UP') | list | length > 0
+
+- name: "Analyze findings"
+  ansible.builtin.include_tasks: analyze.yml
+
+- name: "Build CycloneDX CBOM"
+  ansible.builtin.include_tasks: cbom.yml
+  when: "'cbom' in wildfly_crypto_assessment_report_formats"
+
+- name: "Write reports"
+  ansible.builtin.include_tasks: report.yml
+  when: wildfly_crypto_assessment_report_enabled
+
+- name: "Display assessment summary"
+  ansible.builtin.debug:
+    msg:
+      - "Quantum readiness: {{ wildfly_crypto_assessment_report.summary.quantum_readiness }}"
+      - "Findings: {{ wildfly_crypto_assessment_report.summary.findings_total }}
+        (hardenable now: {{ wildfly_crypto_assessment_report.summary.by_status.hardenable }},
+        blocked upstream: {{ wildfly_crypto_assessment_report.summary.by_status.blocked_upstream }},
+        manual: {{ wildfly_crypto_assessment_report.summary.by_status.manual }})"
+      - "{{ ('Reports: ' ~ wildfly_crypto_assessment_report_files | join(', ')) if wildfly_crypto_assessment_report_enabled else 'Reports disabled' }}"

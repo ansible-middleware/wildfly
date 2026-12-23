@@ -1,0 +1,229 @@
+---
+# Gap analysis. Every finding carries:
+#   quantum_status: classical | hybrid | pqc_only | n/a   (pqc.ansible taxonomy)
+#   status:         hardenable (fix today) | blocked_upstream (needs JDK/EAP/CA support) | manual (review)
+#   severity:       high | medium | low | info
+- name: "Compute findings"
+  vars:
+    std: "{{ wildfly_crypto_assessment_standards }}"
+    jdk: "{{ wildfly_crypto_assessment_jdk }}"
+    kex_hybrid: "{{ wildfly_crypto_assessment_kex_hybrid }}"
+    kex_pqc: "{{ wildfly_crypto_assessment_kex_pqc_only }}"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_findings: >-
+      {%- set f = [] -%}
+      {%- macro add(id, category, severity, status, asset, algorithm, quantum, standards, message, recommendation) -%}
+      {%- set _ = f.append({'id': id, 'category': category, 'severity': severity, 'status': status, 'asset': asset,
+            'algorithm': algorithm, 'quantum_status': quantum, 'standards': standards,
+            'message': message, 'recommendation': recommendation}) -%}
+      {%- endmacro -%}
+      {%- set jdk_note = ('JDK ' ~ jdk.version ~ ' provides ML-KEM at the JCA level, but the TLS stack used by the server does not offer hybrid key exchange.')
+            if jdk.ml_kem_available else ('JDK ' ~ jdk.version ~ ' does not provide ML-KEM.') -%}
+      {%- if not wildfly_crypto_assessment_server_running -%}
+      {{- add('WFCA-SRV-001', 'server', 'high', 'manual', wildfly_crypto_assessment_instance_name, '', 'n/a', [],
+            'The management interface is not reachable; listeners, key stores, certificates and outbound connections were not assessed.',
+            'Start the server (or fix wildfly_crypto_assessment_jboss_cli_controller_host/port) and re-run the assessment.') -}}
+      {%- endif -%}
+      {#- ---------------- TLS endpoints ---------------- -#}
+      {%- for e in wildfly_crypto_assessment_tls_endpoints -%}
+      {%- set p = e.probe | default({}) -%}
+      {%- set probed = p.performed | default(false) and p.success | default(false) -%}
+      {%- set grp = (p.key_exchange_group | default('')) | lower | regex_replace('[-_ ]', '') -%}
+      {%- set kex = 'hybrid' if (p.hybrid_accepted | default(false) or grp in kex_hybrid)
+            else ('pqc_only' if grp in kex_pqc else 'classical') -%}
+      {%- set tls13 = (p.protocol == 'TLSv1.3') if probed else e.tls13_configured -%}
+      {%- if p.performed | default(false) and not p.success | default(false) -%}
+      {{- add('WFCA-TLS-005', 'tls', 'medium', 'manual', e.name, '', 'n/a', [],
+            'TLS handshake probe against ' ~ e.name ~ ' (port ' ~ e.port ~ ') failed: ' ~ p.error,
+            'Check that the listener is reachable from the host and that its key store holds a usable certificate.') -}}
+      {%- endif -%}
+      {%- if kex == 'classical' -%}
+      {{- add('WFCA-TLS-001', 'tls', 'high', 'blocked_upstream', e.name, p.key_exchange_group | default('jdk-default', true), 'classical',
+            [std.fips203, std.cnsa2],
+            'Key exchange on ' ~ e.name ~ ' is classical (' ~ (p.key_exchange_group | default('JDK default groups', true)) ~ ') and exposed to harvest-now-decrypt-later attacks. '
+            ~ (('The server rejected the hybrid group ' ~ p.hybrid_group_offered ~ '. ') if p.hybrid_tested | default(false) else '') ~ jdk_note,
+            'Track hybrid TLS 1.3 key exchange (X25519MLKEM768, SecP384r1MLKEM1024 for CNSA 2.0) in the JDK and WildFly/EAP; re-run this assessment after upgrades.') -}}
+      {%- endif -%}
+      {%- if not tls13 -%}
+      {{- add('WFCA-TLS-002', 'tls', 'medium', 'hardenable', e.name, p.protocol | default('', true), 'classical', [std.sp800_52, std.cnsa2],
+            'TLS 1.3 is not ' ~ ('negotiated' if probed else 'enabled') ~ ' on ' ~ e.name ~ '. Hybrid post-quantum key exchange is only defined for TLS 1.3.',
+            ('Set cipher-suite-names (for example TLS_AES_256_GCM_SHA384) on server-ssl-context ' ~ e.ssl_context ~ '; Elytron leaves TLS 1.3 disabled until it is set.')
+            if e.ssl_context | length > 0 else 'Migrate the listener to an Elytron server-ssl-context with TLS 1.3 enabled.') -}}
+      {%- elif e.protocols | length == 0 or 'TLSv1.2' in e.protocols -%}
+      {{- add('WFCA-TLS-004', 'tls', 'low', 'hardenable', e.name, 'TLSv1.2', 'classical', [std.sp800_52, std.cnsa2],
+            'TLS 1.2 is still accepted on ' ~ e.name ~ '; clients can downgrade to a protocol without post-quantum key exchange.',
+            'Restrict protocols to TLSv1.3 on server-ssl-context ' ~ e.ssl_context ~ ' once clients support it.') -}}
+      {%- endif -%}
+      {%- if probed and not (p.cipher | upper | regex_replace('-', '_')) is search('AES_?256') -%}
+      {{- add('WFCA-TLS-003', 'tls', 'low', 'hardenable', e.name, p.cipher, 'n/a', [std.cnsa2],
+            'Negotiated cipher ' ~ p.cipher ~ ' on ' ~ e.name ~ ' does not use AES-256 (required by CNSA 2.0 against Grover-style attacks).',
+            'Prefer TLS_AES_256_GCM_SHA384 in cipher-suite-names / cipher-suite-filter.') -}}
+      {%- endif -%}
+      {%- endfor -%}
+      {#- ---------------- Management interface ---------------- -#}
+      {%- for m in wildfly_crypto_assessment_management if not m.tls_enabled -%}
+      {{- add('WFCA-MGMT-001', 'management', 'high', 'hardenable', 'management/' ~ m.name, 'none', 'n/a', [std.sp800_52],
+            'Management interface ' ~ m.name ~ ' (port ' ~ (m.plaintext_port | default('?', true)) ~ ') is served without TLS; CLI and console traffic, including credentials, is unencrypted.',
+            'Configure an ssl-context and secure-socket-binding (management-https) on the ' ~ m.name ~ '.') -}}
+      {%- endfor -%}
+      {#- ---------------- Legacy security realms ---------------- -#}
+      {%- for r in wildfly_crypto_assessment_legacy_realms -%}
+      {{- add('WFCA-KS-004', 'keystore', 'medium', 'manual', 'security-realm/' ~ r.name, '', 'classical', [],
+            'Legacy security realm ' ~ r.name ~ ' provides TLS (' ~ r.keystore_path ~ '); its certificates are not visible through Elytron and were not inventoried.',
+            'Migrate to Elytron TLS resources, or inspect the key store manually with keytool.') -}}
+      {%- endfor -%}
+      {#- ---------------- Key stores and key managers ---------------- -#}
+      {%- for ks in wildfly_crypto_assessment_keystores -%}
+      {%- if ks.type | upper == 'JKS' -%}
+      {{- add('WFCA-KS-001', 'keystore', 'low', 'hardenable', 'key-store/' ~ ks.name, 'JKS', 'n/a', [std.sp800_57],
+            'Key store ' ~ ks.name ~ ' uses the legacy JKS format (weak SHA-1 based integrity protection).',
+            'Convert to PKCS12 (keytool -importkeystore -deststoretype PKCS12) and update the key-store type.') -}}
+      {%- endif -%}
+      {%- if ks.password_in_clear_text -%}
+      {{- add('WFCA-KS-002', 'keystore', 'medium', 'hardenable', 'key-store/' ~ ks.name, '', 'n/a', [std.sp800_57],
+            'Key store ' ~ ks.name ~ ' password is stored in clear text in the server configuration.',
+            'Store the password in an Elytron credential store and reference it with credential-reference {store, alias}.') -}}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- for km in wildfly_crypto_assessment_key_managers if km.generate_self_signed_certificate_host | length > 0 -%}
+      {{- add('WFCA-KS-003', 'keystore', 'medium', 'hardenable', 'key-manager/' ~ km.name, '', 'classical', [],
+            'Key manager ' ~ km.name ~ ' auto-generates a self-signed demo certificate for ' ~ km.generate_self_signed_certificate_host ~ '.',
+            'Provision a CA-issued certificate and remove generate-self-signed-certificate-host.') -}}
+      {%- endfor -%}
+      {%- for ks in wildfly_crypto_assessment_alias_truncated | default([]) -%}
+      {{- add('WFCA-KS-005', 'keystore', 'info', 'manual', 'key-store/' ~ ks, '', 'n/a', [],
+            'Key store ' ~ ks ~ ' has more than ' ~ wildfly_crypto_assessment_max_aliases ~ ' entries; only the first ones were inventoried.',
+            'Raise wildfly_crypto_assessment_max_aliases to inventory every entry.') -}}
+      {%- endfor -%}
+      {#- ---------------- Certificates ---------------- -#}
+      {%- set trust_groups = {} -%}
+      {%- for c in wildfly_crypto_assessment_certificates -%}
+      {%- set asset = 'key-store/' ~ c.keystore ~ '/' ~ c.alias -%}
+      {%- set alg = c.key_algorithm ~ (('-' ~ c.key_size) if c.key_size | int > 0 and c.curve | length == 0 else (('-' ~ c.curve) if c.curve | length > 0 else '')) -%}
+      {%- if c.days_to_expiry is not none and c.days_to_expiry < wildfly_crypto_assessment_cert_expiry_warning_days | int -%}
+      {{- add('WFCA-CERT-003', 'certificate', 'high' if c.days_to_expiry < 0 else 'medium', 'manual', asset, alg, c.quantum_status, [std.sp800_57],
+            'Certificate ' ~ c.subject ~ (' expired ' ~ (0 - c.days_to_expiry) ~ ' days ago.' if c.days_to_expiry < 0 else ' expires in ' ~ c.days_to_expiry ~ ' days.'),
+            'Renew the certificate; plan the replacement with a CNSA 2.0 compliant algorithm where possible.') -}}
+      {%- endif -%}
+      {%- if c.keystore_role == 'trust' -%}
+      {%- if c.quantum_status == 'classical' -%}
+      {%- set _ = trust_groups.update({c.keystore: (trust_groups[c.keystore] | default(0)) + 1}) -%}
+      {%- endif -%}
+      {%- else -%}
+      {%- if c.quantum_status == 'classical' -%}
+      {{- add('WFCA-CERT-001', 'certificate', 'medium', 'blocked_upstream', asset, alg ~ ' / ' ~ c.signature_algorithm, 'classical', [std.fips204, std.fips205, std.cnsa2],
+            'Certificate ' ~ c.subject ~ ' uses a classical ' ~ alg ~ ' key with ' ~ c.signature_algorithm ~ ' signatures. '
+            ~ ('The JDK supports ML-DSA at the JCA level, but ML-DSA certificates are not yet usable for TLS in this stack and need CA support.'
+               if jdk.ml_dsa_available else 'The JDK does not provide ML-DSA.'),
+            'Plan migration to ML-DSA-87 (CNSA 2.0) or composite ML-DSA certificates once the JDK, WildFly/EAP and the issuing CA support them.') -}}
+      {%- endif -%}
+      {%- if (c.key_algorithm == 'RSA' and c.key_size | int < wildfly_crypto_assessment_min_rsa_key_size | int)
+            or (c.key_algorithm == 'EC' and c.key_size | int < wildfly_crypto_assessment_min_ec_key_size | int) -%}
+      {{- add('WFCA-CERT-002', 'certificate', 'medium', 'hardenable', asset, alg, 'classical', [std.cnsa2, std.sp800_57],
+            'Certificate ' ~ c.subject ~ ' uses ' ~ alg ~ ', below the CNSA transitional minimum (RSA-' ~ wildfly_crypto_assessment_min_rsa_key_size ~ ' / EC P-' ~ wildfly_crypto_assessment_min_ec_key_size ~ ').',
+            'Re-issue with RSA-3072+ or ECDSA P-384 while post-quantum certificates are not yet available.') -}}
+      {%- endif -%}
+      {%- if c.quantum_status == 'classical' and c.not_after[:10] > wildfly_crypto_assessment_cnsa2_deadline -%}
+      {{- add('WFCA-CERT-004', 'certificate', 'low', 'manual', asset, alg, 'classical', [std.cnsa2],
+            'Classical certificate ' ~ c.subject ~ ' is valid until ' ~ c.not_after[:10] ~ ', beyond the CNSA 2.0 exclusive-use date ' ~ wildfly_crypto_assessment_cnsa2_deadline ~ '.',
+            'Shorten certificate lifetimes so classical certificates are rotated out before the deadline.') -}}
+      {%- endif -%}
+      {%- if c.self_signed and c.keystore_role == 'key' -%}
+      {{- add('WFCA-CERT-005', 'certificate', 'low', 'manual', asset, alg, c.quantum_status, [],
+            'Server certificate ' ~ c.subject ~ ' is self-signed.', 'Use a certificate issued by a managed CA so it can be rotated centrally.') -}}
+      {%- endif -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- for ks, n in trust_groups.items() -%}
+      {{- add('WFCA-CERT-006', 'certificate', 'info', 'blocked_upstream', 'key-store/' ~ ks, 'classical', 'classical', [std.fips204, std.cnsa2],
+            'Trust store ' ~ ks ~ ' contains ' ~ n ~ ' classical CA certificates.',
+            'Add post-quantum or composite trust anchors as CAs publish them.') -}}
+      {%- endfor -%}
+      {#- ---------------- JDK ---------------- -#}
+      {%- if not jdk.ml_kem_available or not jdk.ml_dsa_available -%}
+      {{- add('WFCA-JDK-001', 'jdk', 'high', 'blocked_upstream', jdk.java_home, 'JDK ' ~ jdk.version, 'classical', [std.fips203, std.fips204],
+            'JDK ' ~ jdk.version ~ ' (' ~ jdk.vendor ~ ') lacks ' ~ ([('ML-KEM' if not jdk.ml_kem_available else ''), ('ML-DSA' if not jdk.ml_dsa_available else '')] | reject('equalto', '') | join(' and ')) ~ ' at the JCA level.',
+            'Move to a JDK build that ships FIPS 203/204 algorithms (OpenJDK 24+, or a vendor LTS build with the backport) supported by your WildFly/EAP version.') -}}
+      {%- endif -%}
+      {%- if not jdk.security_settings_available -%}
+      {{- add('WFCA-JDK-002', 'jdk', 'info', 'manual', jdk.java_home, 'JDK ' ~ jdk.version, 'n/a', [],
+            'Effective JDK security settings could not be read (java -XshowSettings:security unsupported or java not found); values come from java.security only.',
+            'Review java.security and any java.security.properties overrides manually.') -}}
+      {%- endif -%}
+      {#- ---------------- Platform ---------------- -#}
+      {%- if wildfly_crypto_assessment_platform.crypto_policy is match('LEGACY') -%}
+      {{- add('WFCA-PLAT-001', 'platform', 'medium', 'hardenable', inventory_hostname, wildfly_crypto_assessment_platform.crypto_policy, 'classical', [std.sp800_52],
+            'System crypto policy is ' ~ wildfly_crypto_assessment_platform.crypto_policy ~ '; the JDK inherits it when security.useSystemPropertiesFile=true.',
+            'Switch to DEFAULT or FUTURE (update-crypto-policies --set).') -}}
+      {%- endif -%}
+      {%- if not wildfly_crypto_assessment_platform.fips_enabled -%}
+      {{- add('WFCA-PLAT-002', 'platform', 'info', 'manual', inventory_hostname, '', 'n/a', [],
+            'Host is not running in FIPS mode.', 'Enable FIPS mode if the environment must use FIPS 140-3 validated modules.') -}}
+      {%- endif -%}
+      {#- ---------------- Traffic paths ---------------- -#}
+      {%- for t in wildfly_crypto_assessment_traffic_paths -%}
+      {%- set asset = t.type ~ '/' ~ t.name -%}
+      {%- if t.tls is sameas false -%}
+      {{- add('WFCA-PATH-001', 'traffic-path', 'medium', 'hardenable', asset, 'none', 'n/a', [std.sp800_52],
+            t.type ~ ' ' ~ t.name ~ ' (' ~ t.target ~ ') does not appear to use TLS or encryption.',
+            'Enable TLS (or JGroups SYM_ENCRYPT for cluster traffic) for this connection.') -}}
+      {%- elif t.tls is sameas true -%}
+      {{- add('WFCA-PATH-002', 'traffic-path', 'info', 'blocked_upstream', asset, t.detail, 'classical', [std.fips203],
+            t.type ~ ' ' ~ t.name ~ ' is encrypted with classical public-key cryptography.',
+            'No action possible until hybrid key exchange is available end to end; keep inventoried.') -}}
+      {%- elif t.tls == 'unknown' -%}
+      {{- add('WFCA-PATH-003', 'traffic-path', 'low', 'manual', asset, '', 'n/a', [],
+            'Could not determine whether ' ~ t.type ~ ' ' ~ t.name ~ ' is encrypted.', 'Review the connection configuration manually.') -}}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ f }}
+
+- name: "Assemble report"
+  vars:
+    findings: "{{ wildfly_crypto_assessment_findings }}"
+    quantum_vulnerable: >-
+      {{ findings | selectattr('id', 'in', ['WFCA-TLS-001', 'WFCA-CERT-001', 'WFCA-PATH-002', 'WFCA-JDK-001']) | list | length > 0 }}
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_report:
+      schema_version: "{{ wildfly_crypto_assessment_schema_version }}"
+      generator: middleware_automation.wildfly.wildfly_crypto_assessment
+      generated_at: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+      host: "{{ inventory_hostname }}"
+      instance:
+        name: "{{ wildfly_crypto_assessment_instance_name }}"
+        home: "{{ wildfly_crypto_assessment_home }}"
+        management: "{{ wildfly_crypto_assessment_jboss_cli_controller_host }}:{{ wildfly_crypto_assessment_controller_port }}"
+        running: "{{ wildfly_crypto_assessment_server_running }}"
+        server: "{{ wildfly_crypto_assessment_server }}"
+      platform: "{{ wildfly_crypto_assessment_platform }}"
+      jdk: "{{ wildfly_crypto_assessment_jdk | combine({'major': wildfly_crypto_assessment_jdk.major | int}) }}"
+      tls_endpoints: "{{ wildfly_crypto_assessment_tls_endpoints }}"
+      management_interfaces: "{{ wildfly_crypto_assessment_management }}"
+      ssl_contexts: "{{ wildfly_crypto_assessment_ssl_contexts }}"
+      keystores: "{{ wildfly_crypto_assessment_keystores }}"
+      key_managers: "{{ wildfly_crypto_assessment_key_managers }}"
+      trust_managers: "{{ wildfly_crypto_assessment_trust_managers }}"
+      legacy_security_realms: "{{ wildfly_crypto_assessment_legacy_realms }}"
+      certificates: "{{ wildfly_crypto_assessment_certificates }}"
+      providers: "{{ wildfly_crypto_assessment_providers }}"
+      traffic_paths: "{{ wildfly_crypto_assessment_traffic_paths }}"
+      outbound_socket_bindings: "{{ wildfly_crypto_assessment_outbound_bindings }}"
+      findings: "{{ findings }}"
+      summary: >-
+        {{ {
+          'quantum_readiness': 'not_assessed' if not wildfly_crypto_assessment_server_running
+            else ('quantum_vulnerable' if quantum_vulnerable | bool else 'pqc_ready'),
+          'findings_total': findings | length,
+          'by_status': {
+            'hardenable': findings | selectattr('status', 'eq', 'hardenable') | list | length,
+            'blocked_upstream': findings | selectattr('status', 'eq', 'blocked_upstream') | list | length,
+            'manual': findings | selectattr('status', 'eq', 'manual') | list | length },
+          'by_severity': {
+            'high': findings | selectattr('severity', 'eq', 'high') | list | length,
+            'medium': findings | selectattr('severity', 'eq', 'medium') | list | length,
+            'low': findings | selectattr('severity', 'eq', 'low') | list | length,
+            'info': findings | selectattr('severity', 'eq', 'info') | list | length },
+          'tls_endpoints': wildfly_crypto_assessment_tls_endpoints | length,
+          'certificates': wildfly_crypto_assessment_certificates | length,
+          'hybrid_kex_endpoints': wildfly_crypto_assessment_tls_endpoints | selectattr('probe', 'defined')
+            | selectattr('probe.hybrid_accepted') | list | length } }}

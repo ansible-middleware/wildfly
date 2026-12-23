@@ -1,0 +1,5 @@
+---
+crypto_assessment_home: "/opt/wildfly/wildfly-{{ wildfly_version }}"
+crypto_assessment_config_dir: "{{ crypto_assessment_home }}/standalone/configuration"
+crypto_assessment_store_password: 'changeit'
+crypto_assessment_report_dir: "/tmp/molecule-wildfly-crypto-assessment"

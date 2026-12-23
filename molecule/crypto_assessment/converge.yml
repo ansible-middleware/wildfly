@@ -1,0 +1,11 @@
+---
+- name: "Assess the cryptographic posture of WildFly"
+  hosts: all
+  gather_facts: true
+  vars_files:
+    - ../../playbooks/vars/vars.yml
+    - vars.yml
+  roles:
+    - role: wildfly_crypto_assessment
+      vars:
+        wildfly_crypto_assessment_report_dir: "{{ crypto_assessment_report_dir }}"

@@ -1,0 +1,112 @@
+{% set r = wildfly_crypto_assessment_report %}
+{% set s = r.summary %}
+{% macro cell(v) %}{{ (v if v is not none else '') | string | replace('|', '\\|') | replace('\n', ' ') }}{% endmacro %}
+# Post-quantum cryptography readiness: {{ r.host }} / {{ r.instance.name }}
+
+Generated {{ r.generated_at }} by `{{ r.generator }}` (schema {{ r.schema_version }}).
+
+| | |
+|---|---|
+| Server | {{ r.instance.server.product_name | default('n/a') }} {{ r.instance.server.product_version | default('') }} ({{ 'running' if r.instance.running else 'not reachable' }}) |
+| JDK | {{ r.jdk.version }} ({{ r.jdk.vendor }}) at `{{ r.jdk.java_home }}` |
+| Host | {{ r.platform.os }}, crypto policy `{{ r.platform.crypto_policy }}`, FIPS {{ 'enabled' if r.platform.fips_enabled else 'disabled' }} |
+| **Quantum readiness** | **{{ s.quantum_readiness }}** |
+| Findings | {{ s.findings_total }} total: {{ s.by_status.hardenable }} hardenable now, {{ s.by_status.blocked_upstream }} blocked upstream, {{ s.by_status.manual }} manual review |
+| Severity | {{ s.by_severity.high }} high, {{ s.by_severity.medium }} medium, {{ s.by_severity.low }} low, {{ s.by_severity.info }} info |
+
+**Status legend:** *hardenable*: can be fixed today with configuration. *blocked_upstream*: needs post-quantum support in the JDK, WildFly/EAP or the CA. *manual*: needs human review.
+
+## Post-quantum capability
+
+| Capability | Status |
+|---|---|
+| ML-KEM (FIPS 203) in JDK | {{ 'available' if r.jdk.ml_kem_available else 'not available' }} |
+| ML-DSA (FIPS 204) in JDK | {{ 'available' if r.jdk.ml_dsa_available else 'not available' }} |
+| SLH-DSA (FIPS 205) in JDK | {{ 'available' if r.jdk.slh_dsa_available else 'not available' }} |
+| Hybrid TLS key exchange accepted by server | {{ s.hybrid_kex_endpoints }} of {{ s.tls_endpoints }} endpoints |
+| OpenSSL on host | {{ r.platform.openssl_version }}{{ ' (ML-KEM capable, hybrid probe performed)' if r.platform.openssl_ml_kem else ' (no ML-KEM, hybrid probe skipped)' if r.platform.openssl_available else '' }} |
+
+## Findings
+
+{% if r.findings | length == 0 %}
+No findings.
+{% else %}
+| ID | Severity | Status | Quantum | Asset | Finding | Recommendation |
+|---|---|---|---|---|---|---|
+{% for sev in ['high', 'medium', 'low', 'info'] %}
+{% for f in r.findings | selectattr('severity', 'eq', sev) %}
+| {{ f.id }} | {{ f.severity }} | {{ f.status }} | {{ f.quantum_status }} | `{{ cell(f.asset) }}` | {{ cell(f.message) }}{{ (' *(' ~ (f.standards | join(', ')) ~ ')*') if f.standards | length > 0 else '' }} | {{ cell(f.recommendation) }} |
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+## TLS endpoints
+
+{% if r.tls_endpoints | length == 0 %}
+No TLS endpoints found.
+{% else %}
+| Endpoint | Port | SSL context | Configured protocols | TLS 1.3 configured | Negotiated | Key exchange | Hybrid ({{ wildfly_crypto_assessment_probe_hybrid_group }}) | Server key |
+|---|---|---|---|---|---|---|---|---|
+{% for e in r.tls_endpoints %}
+{% set p = e.probe | default({}) %}
+| {{ e.name }} | {{ cell(e.port) }} | {{ cell(e.ssl_context or e.security_realm) }} | {{ (e.protocols | join(', ')) or 'JDK default' }} | {{ 'yes' if e.tls13_configured else 'no' }} | {{ (p.protocol ~ ' ' ~ p.cipher) if p.success | default(false) else ('probe failed' if p.performed | default(false) else 'not probed') }} | {{ cell(p.key_exchange_group | default('')) }} | {{ ('accepted' if p.hybrid_accepted else 'rejected') if p.hybrid_tested | default(false) else 'not tested' }} | {{ (p.server_key_bits ~ ' bit') if p.server_key_bits | default(0) > 0 else '' }} |
+{% endfor %}
+{% endif %}
+
+## Management interfaces
+
+| Interface | TLS | SSL context | Plain port |
+|---|---|---|---|
+{% for m in r.management_interfaces %}
+| {{ m.name }} | {{ 'yes' if m.tls_enabled else '**no**' }} | {{ cell(m.ssl_context) }} | {{ cell(m.plaintext_port) }} |
+{% endfor %}
+
+## Certificates
+
+{% if r.certificates | length == 0 %}
+No certificates inventoried.
+{% else %}
+| Key store | Alias | Role | Subject | Key | Signature | Expires | Days left | Quantum |
+|---|---|---|---|---|---|---|---|---|
+{% for c in r.certificates %}
+| {{ c.keystore }} | {{ cell(c.alias) }} | {{ c.keystore_role }} | {{ cell(c.subject) }} | {{ c.key_algorithm }}{{ (' ' ~ c.key_size) if c.key_size | int > 0 else '' }}{{ (' ' ~ c.curve) if c.curve else '' }} | {{ c.signature_algorithm }} | {{ c.not_after[:10] }} | {{ cell(c.days_to_expiry) }} | {{ c.quantum_status }} |
+{% endfor %}
+{% endif %}
+
+## Key stores
+
+| Name | Type | Path | State | Entries | Clear-text password |
+|---|---|---|---|---|---|
+{% for k in r.keystores %}
+| {{ k.name }} | {{ k.type }} | `{{ cell(k.path) }}` | {{ k.state }} | {{ k.size }} | {{ 'yes' if k.password_in_clear_text else 'no' }} |
+{% endfor %}
+
+## JDK
+
+- **Version:** {{ r.jdk.version }}, vendor {{ r.jdk.vendor }}. JAVA_HOME `{{ r.jdk.java_home }}` (source: {{ r.jdk.java_home_source }})
+- **java.security:** `{{ r.jdk.java_security_file }}`. System crypto policy is {{ 'honoured' if r.jdk.use_system_crypto_policy else 'not honoured' }} (`security.useSystemPropertiesFile`)
+- **Providers:** {{ r.jdk.providers | join(', ') }}
+- **Enabled TLS protocols:** {{ (r.jdk.tls_enabled_protocols | join(', ')) or 'unknown' }}
+- **Named groups:** {{ r.jdk.named_groups }}
+- **Post-quantum JCA services:** {{ (r.jdk.pqc_jca_services | join(', ')) or 'none' }}
+{% if r.jdk.java_security_override %}
+- **java.security.properties override:** `{{ r.jdk.java_security_override }}`
+{% endif %}
+
+## Elytron providers
+
+- **Final providers:** {{ r.providers.final_providers | default('n/a', true) }}
+- **Provider loaders:** {{ (r.providers.provider_loaders | default([]) | join(', ')) or 'none' }}
+- **Credential stores:** {{ ((r.providers.credential_stores | default([])) + (r.providers.secret_key_credential_stores | default([]))) | join(', ') or 'none' }}
+
+## Service-to-service traffic paths
+
+{% if r.traffic_paths | length == 0 %}
+No outbound or cluster traffic paths detected.
+{% else %}
+| Type | Name | Target | Encrypted | Detail |
+|---|---|---|---|---|
+{% for t in r.traffic_paths %}
+| {{ t.type }} | {{ cell(t.name) }} | `{{ cell(t.target) }}` | {{ t.tls }} | {{ cell(t.detail) }} |
+{% endfor %}
+{% endif %}

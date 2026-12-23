@@ -1,0 +1,82 @@
+---
+# Certificate details are read through the management model (read-alias), so key
+# store passwords are never needed by Ansible.
+- name: "List key store aliases"
+  ansible.builtin.include_tasks: cli.yml
+  vars:
+    wildfly_crypto_assessment_cli_batch_name: aliases
+    wildfly_crypto_assessment_cli_batch: >-
+      {%- set ops = [] -%}
+      {%- for ks in wildfly_crypto_assessment_keystores if ks.state == 'UP' -%}
+      {%- set _ = ops.append({'key': ks.name, 'cmd': '/subsystem=elytron/key-store=' ~ ks.name ~ ':read-aliases'}) -%}
+      {%- endfor -%}
+      {{ ops }}
+
+- name: "Build alias operations"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_alias_batch: >-
+      {%- set ops = [] -%}
+      {%- for ks, doc in wildfly_crypto_assessment_cli_results.items() -%}
+      {%- for alias in (doc.result | default([], true))[:wildfly_crypto_assessment_max_aliases | int] -%}
+      {%- set _ = ops.append({'key': ks ~ '|' ~ alias, 'ks': ks, 'alias': alias,
+            'cmd': '/subsystem=elytron/key-store=' ~ ks ~ ':read-alias(alias="' ~ alias ~ '")'}) -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ ops }}
+    wildfly_crypto_assessment_alias_truncated: >-
+      {%- set out = [] -%}
+      {%- for ks, doc in wildfly_crypto_assessment_cli_results.items()
+            if (doc.result | default([], true) | length) > (wildfly_crypto_assessment_max_aliases | int) -%}
+      {%- set _ = out.append(ks) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: "Read certificate details"
+  ansible.builtin.include_tasks: cli.yml
+  vars:
+    wildfly_crypto_assessment_cli_batch_name: certificates
+    wildfly_crypto_assessment_cli_batch: "{{ wildfly_crypto_assessment_alias_batch }}"
+  when: wildfly_crypto_assessment_alias_batch | length > 0
+
+- name: "Extract certificate inventory"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_certificates: >-
+      {%- set out = [] -%}
+      {%- set key_stores = wildfly_crypto_assessment_key_managers | map(attribute='key_store') | list -%}
+      {%- set trust_stores = wildfly_crypto_assessment_trust_managers | map(attribute='key_store') | list -%}
+      {%- for op in wildfly_crypto_assessment_alias_batch -%}
+      {%- set r = wildfly_crypto_assessment_cli_results[op.key].result | default({}, true) -%}
+      {%- set chain = r['certificate-chain'] | default([], true) -%}
+      {%- set cert = (chain + [r.certificate | default({}, true)]) | first -%}
+      {%- set pk = cert['public-key'] | default('') | lower -%}
+      {%- set ns = namespace(alg=cert.algorithm | default('unknown', true), size=0, curve='') -%}
+      {%- if ns.alg == 'RSA' -%}
+      {%- set m2 = (pk | regex_findall('(?:^|:)02:82:([0-9a-f]{2}:[0-9a-f]{2})') + ['']) | first | replace(':', '') -%}
+      {%- set m1 = (pk | regex_findall('(?:^|:)02:81:([0-9a-f]{2})') + ['']) | first -%}
+      {%- set mlen = (m2 | int(base=16)) if m2 | length > 0 else ((m1 | int(base=16)) if m1 | length > 0 else 0) -%}
+      {%- set ns.size = (mlen - (mlen % 2)) * 8 -%}
+      {%- else -%}
+      {%- for o in wildfly_crypto_assessment_key_oids if o.pattern in pk -%}
+      {%- set ns.alg = o.algorithm -%}{%- set ns.size = o.size -%}{%- set ns.curve = o.curve -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- set sig = cert['signature-algorithm'] | default('unknown', true) -%}
+      {%- set pqc_key = ns.alg is search('(?i)ML-?DSA|SLH-?DSA') -%}
+      {%- set composite = pqc_key and ns.alg is search('(?i)RSA|ECDSA|Ed25519|Ed448') -%}
+      {%- set not_after = cert['not-after'] | default('', true) -%}
+      {%- set days = ((not_after[:19] | to_datetime('%Y-%m-%dT%H:%M:%S')) - now(utc=true)).days if not_after | length >= 19 else none -%}
+      {%- set _ = out.append({
+            'keystore': op.ks, 'alias': op.alias,
+            'keystore_role': 'key' if op.ks in key_stores else ('trust' if op.ks in trust_stores else 'unreferenced'),
+            'entry_type': r['entry-type'] | default('unknown', true),
+            'subject': cert.subject | default('', true), 'issuer': cert.issuer | default('', true),
+            'self_signed': (cert.subject | default('a')) == (cert.issuer | default('b')),
+            'chain_length': chain | length,
+            'key_algorithm': ns.alg, 'key_size': ns.size, 'curve': ns.curve,
+            'signature_algorithm': sig,
+            'not_before': cert['not-before'] | default('', true), 'not_after': not_after,
+            'days_to_expiry': days,
+            'sha256_fingerprint': cert['sha-256-digest'] | default('', true),
+            'quantum_status': 'hybrid' if composite else ('pqc_only' if pqc_key else 'classical')}) -%}
+      {%- endfor -%}
+      {{ out }}

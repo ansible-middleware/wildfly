@@ -1,0 +1,170 @@
+---
+# CycloneDX 1.6 Cryptography Bill of Materials (CBOM) built from the assessment.
+# Components: the server (metadata.component), the JDK (platform), and one
+# cryptographic-asset per TLS protocol instance, algorithm, certificate and public key.
+- name: "Build CycloneDX CBOM"
+  vars:
+    r: "{{ wildfly_crypto_assessment_report }}"
+    algorithm_table: "{{ wildfly_crypto_assessment_cbom_algorithms }}"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_cbom: >-
+      {%- set prefix = 'wildfly_crypto_assessment:' -%}
+      {%- set server_ref = 'server/' ~ r.host ~ '/' ~ r.instance.name -%}
+      {%- set jdk_ref = 'platform/jdk/' ~ r.host -%}
+      {%- set components = [] -%}
+      {%- set alg_refs = {} -%}
+      {%- set deps = {} -%}
+      {#- Register an algorithm component once and output its bom-ref. -#}
+      {%- macro alg(name, primitive='unknown', classical=none, nist_q=none, extra={}) -%}
+      {%- set norm = name | lower | regex_replace('[-_ ]', '') -%}
+      {%- set m = algorithm_table[norm] | default({}) -%}
+      {%- set label = m.name | default(name) -%}
+      {%- set ref = 'crypto/algorithm/' ~ (label | lower | regex_replace('[^a-z0-9.]+', '-')) -%}
+      {%- if ref not in alg_refs -%}
+      {%- set ap = {'primitive': m.primitive | default(primitive), 'executionEnvironment': 'software-plain-ram',
+            'cryptoFunctions': m.functions | default(['unknown'])} -%}
+      {%- if m.param | default('') | length > 0 -%}{%- set ap = ap | combine({'parameterSetIdentifier': m.param}) -%}{%- endif -%}
+      {%- if m.curve | default('') | length > 0 -%}{%- set ap = ap | combine({'curve': m.curve}) -%}{%- endif -%}
+      {%- if m.mode is defined -%}{%- set ap = ap | combine({'mode': m.mode}) -%}{%- endif -%}
+      {%- set cl = m.classical | default(classical) -%}
+      {%- set nq = m.nist_q | default(nist_q) -%}
+      {%- if cl is not none -%}{%- set ap = ap | combine({'classicalSecurityLevel': cl | int}) -%}{%- endif -%}
+      {%- if nq is not none -%}{%- set ap = ap | combine({'nistQuantumSecurityLevel': nq | int}) -%}{%- endif -%}
+      {%- set ap = ap | combine(extra) -%}
+      {%- set qs = 'n/a' if ap.primitive in ['ae', 'block-cipher', 'stream-cipher', 'hash', 'mac', 'kdf'] else
+            ('classical' if nq is not none and nq | int == 0 else
+            ('hybrid' if ap.primitive == 'kem' and ap.curve is defined else
+            ('pqc_only' if nq is not none and nq | int > 0 else 'unknown'))) -%}
+      {%- set _ = alg_refs.update({ref: label}) -%}
+      {%- set _ = components.append({'type': 'cryptographic-asset', 'bom-ref': ref, 'name': label,
+            'cryptoProperties': {'assetType': 'algorithm', 'algorithmProperties': ap},
+            'properties': [{'name': prefix ~ 'quantum_status', 'value': qs}]}) -%}
+      {%- endif -%}
+      {{- ref -}}
+      {%- endmacro -%}
+      {%- macro rsa_level(size) -%}{{- 128 if size | int >= 3072 else (112 if size | int >= 2048 else 80) -}}{%- endmacro -%}
+      {%- macro ec_level(curve) -%}{{- {'P-256': 128, 'P-384': 192, 'P-521': 256, 'Ed25519': 128, 'Ed448': 224}[curve] | default(128) -}}{%- endmacro -%}
+      {%- macro pqc_level(name) -%}{{- 2 if name is search('44') else (3 if name is search('65|192') else (5 if name is search('87|256') else 1)) -}}{%- endmacro -%}
+      {#- ---------- certificates and public keys ---------- -#}
+      {%- set cert_refs_by_ks = {} -%}
+      {%- for c in r.certificates -%}
+      {%- set pqc = c.quantum_status in ['pqc_only', 'hybrid'] -%}
+      {%- set level = (pqc_level(c.key_algorithm) | int) if pqc else none -%}
+      {%- if c.key_algorithm == 'RSA' -%}
+      {%- set key_ref = alg('RSA-' ~ c.key_size, 'pke', rsa_level(c.key_size) | int, 0, {'parameterSetIdentifier': c.key_size | string, 'cryptoFunctions': ['sign', 'verify', 'encrypt', 'decrypt']}) | trim -%}
+      {%- elif c.key_algorithm == 'EC' -%}
+      {%- set key_ref = alg('ECDSA-' ~ c.curve, 'signature', ec_level(c.curve) | int, 0, {'curve': c.curve, 'parameterSetIdentifier': c.key_size | string, 'cryptoFunctions': ['sign', 'verify']}) | trim -%}
+      {%- elif pqc -%}
+      {%- set key_ref = alg(c.key_algorithm, 'signature', none, level, {'cryptoFunctions': ['sign', 'verify']}) | trim -%}
+      {%- else -%}
+      {%- set key_ref = alg(c.key_algorithm, 'signature', (ec_level(c.curve) | int) if c.curve else none, 0, {'cryptoFunctions': ['sign', 'verify']}) | trim -%}
+      {%- endif -%}
+      {%- set sig_pqc = c.signature_algorithm is search('(?i)ML-?DSA|SLH-?DSA') -%}
+      {%- set sig_ref = alg(c.signature_algorithm, 'signature', none, (pqc_level(c.signature_algorithm) | int) if sig_pqc else 0, {'cryptoFunctions': ['sign', 'verify']}) | trim -%}
+      {%- set base = c.keystore ~ '/' ~ c.alias -%}
+      {%- set pk_ref = 'crypto/key/' ~ base -%}
+      {%- set cert_ref = 'crypto/certificate/' ~ base -%}
+      {%- set rcm = {'type': 'public-key', 'algorithmRef': key_ref, 'format': 'X.509 SubjectPublicKeyInfo'} -%}
+      {%- if c.key_size | int > 0 -%}{%- set rcm = rcm | combine({'size': c.key_size | int}) -%}{%- endif -%}
+      {%- set _ = components.append({'type': 'cryptographic-asset', 'bom-ref': pk_ref, 'name': 'Public key ' ~ base,
+            'cryptoProperties': {'assetType': 'related-crypto-material', 'relatedCryptoMaterialProperties': rcm}}) -%}
+      {%- set cp = {'subjectName': c.subject, 'issuerName': c.issuer, 'signatureAlgorithmRef': sig_ref,
+            'subjectPublicKeyRef': pk_ref, 'certificateFormat': 'X.509'} -%}
+      {%- if c.not_before -%}{%- set cp = cp | combine({'notValidBefore': c.not_before | regex_replace('([+-]\d{2})(\d{2})$', '\\1:\\2')}) -%}{%- endif -%}
+      {%- if c.not_after -%}{%- set cp = cp | combine({'notValidAfter': c.not_after | regex_replace('([+-]\d{2})(\d{2})$', '\\1:\\2')}) -%}{%- endif -%}
+      {%- set _ = components.append({'type': 'cryptographic-asset', 'bom-ref': cert_ref, 'name': c.subject,
+            'cryptoProperties': {'assetType': 'certificate', 'certificateProperties': cp},
+            'properties': [
+              {'name': prefix ~ 'keystore', 'value': c.keystore},
+              {'name': prefix ~ 'alias', 'value': c.alias | string},
+              {'name': prefix ~ 'keystore_role', 'value': c.keystore_role},
+              {'name': prefix ~ 'self_signed', 'value': c.self_signed | string | lower},
+              {'name': prefix ~ 'days_to_expiry', 'value': c.days_to_expiry | string},
+              {'name': prefix ~ 'sha256_fingerprint', 'value': c.sha256_fingerprint | string},
+              {'name': prefix ~ 'quantum_status', 'value': c.quantum_status}]}) -%}
+      {%- set _ = deps.update({cert_ref: [sig_ref, pk_ref], pk_ref: [key_ref]}) -%}
+      {%- set _ = cert_refs_by_ks.update({c.keystore: (cert_refs_by_ks[c.keystore] | default([])) + [cert_ref]}) -%}
+      {%- endfor -%}
+      {#- ---------- TLS protocol instances ---------- -#}
+      {%- set protocol_refs = [] -%}
+      {%- for e in r.tls_endpoints -%}
+      {%- set p = e.probe | default({}) -%}
+      {%- set ok = p.success | default(false) -%}
+      {%- set ref = 'crypto/protocol/' ~ e.name -%}
+      {%- set alg_list = [] -%}
+      {%- if ok and p.key_exchange_group -%}
+      {%- set _ = alg_list.append(alg(p.key_exchange_group, 'key-agree') | trim) -%}
+      {%- endif -%}
+      {%- set cu = (p.cipher | default('')) | upper | regex_replace('-', '_') -%}
+      {%- set sym = 'aes256gcm' if cu is search('AES_?256_GCM') else ('aes128gcm' if cu is search('AES_?128_GCM')
+            else ('chacha20poly1305' if 'CHACHA20' in cu else ('aes256cbc' if cu is search('AES_?256') else ('aes128cbc' if cu is search('AES_?128') else '')))) -%}
+      {%- if ok and sym -%}{%- set _ = alg_list.append(alg(sym) | trim) -%}{%- endif -%}
+      {%- set hsh = 'sha384' if cu is search('SHA384$') else ('sha256' if cu is search('SHA256$') else ('sha1' if cu is search('_SHA$') else '')) -%}
+      {%- if ok and hsh -%}{%- set _ = alg_list.append(alg(hsh) | trim) -%}{%- endif -%}
+      {%- set pp = {'type': 'tls', 'version': (p.protocol | default('') | regex_replace('^TLSv', '')) if ok else 'unknown'} -%}
+      {%- if ok -%}{%- set pp = pp | combine({'cipherSuites': [{'name': p.cipher, 'algorithms': alg_list}]}) -%}{%- endif -%}
+      {%- set kex_norm = (p.key_exchange_group | default('')) | lower | regex_replace('[-_ ]', '') -%}
+      {%- set kex_status = 'hybrid' if p.hybrid_accepted | default(false) or kex_norm in wildfly_crypto_assessment_kex_hybrid
+            else ('pqc_only' if kex_norm in wildfly_crypto_assessment_kex_pqc_only else ('classical' if ok else 'unknown')) -%}
+      {%- set _ = components.append({'type': 'cryptographic-asset', 'bom-ref': ref,
+            'name': ('TLS ' ~ pp.version ~ ' ' ~ e.name) if ok else ('TLS ' ~ e.name),
+            'cryptoProperties': {'assetType': 'protocol', 'protocolProperties': pp},
+            'properties': [
+              {'name': prefix ~ 'endpoint_kind', 'value': e.kind},
+              {'name': prefix ~ 'port', 'value': e.port | string},
+              {'name': prefix ~ 'ssl_context', 'value': e.ssl_context or e.security_realm or ''},
+              {'name': prefix ~ 'configured_protocols', 'value': (e.protocols | join(',')) or 'jdk-default'},
+              {'name': prefix ~ 'tls13_configured', 'value': e.tls13_configured | string | lower},
+              {'name': prefix ~ 'probe', 'value': 'success' if ok else ('failed' if p.performed | default(false) else 'not-performed')},
+              {'name': prefix ~ 'hybrid_group_tested', 'value': (p.hybrid_group_offered ~ ':' ~ ('accepted' if p.hybrid_accepted else 'rejected')) if p.hybrid_tested | default(false) else 'not-tested'},
+              {'name': prefix ~ 'quantum_status', 'value': kex_status}]}) -%}
+      {%- set ctx = (r.ssl_contexts | selectattr('name', 'eq', e.ssl_context) | list + [{}]) | first -%}
+      {%- set km = (r.key_managers | selectattr('name', 'eq', ctx.key_manager | default('')) | list + [{}]) | first -%}
+      {%- set _ = deps.update({ref: alg_list + (cert_refs_by_ks[km.key_store | default('')] | default([]))}) -%}
+      {%- set _ = protocol_refs.append(ref) -%}
+      {%- endfor -%}
+      {#- ---------- metadata, platform and dependency graph ---------- -#}
+      {%- set jdk = r.jdk -%}
+      {%- set _ = components.insert(0, {'type': 'platform', 'bom-ref': jdk_ref, 'name': 'Java Runtime (' ~ jdk.vendor ~ ')', 'version': jdk.version | string,
+            'properties': [
+              {'name': prefix ~ 'java_home', 'value': jdk.java_home},
+              {'name': prefix ~ 'providers', 'value': jdk.providers | join(',')},
+              {'name': prefix ~ 'ml_kem_available', 'value': jdk.ml_kem_available | string | lower},
+              {'name': prefix ~ 'ml_dsa_available', 'value': jdk.ml_dsa_available | string | lower},
+              {'name': prefix ~ 'slh_dsa_available', 'value': jdk.slh_dsa_available | string | lower},
+              {'name': prefix ~ 'pqc_jca_services', 'value': jdk.pqc_jca_services | join(',')},
+              {'name': prefix ~ 'tls_enabled_protocols', 'value': jdk.tls_enabled_protocols | join(',')},
+              {'name': prefix ~ 'named_groups', 'value': jdk.named_groups | string}]}) -%}
+      {%- set dependencies = [{'ref': server_ref, 'dependsOn': [jdk_ref] + protocol_refs + (cert_refs_by_ks.values() | flatten | unique | list)}] -%}
+      {%- for ref, on in deps.items() -%}
+      {%- set _ = dependencies.append({'ref': ref, 'dependsOn': on | unique | list}) -%}
+      {%- endfor -%}
+      {%- for ref in alg_refs.keys() if ref not in deps -%}
+      {%- set _ = dependencies.append({'ref': ref, 'dependsOn': []}) -%}
+      {%- endfor -%}
+      {%- set _ = dependencies.append({'ref': jdk_ref, 'dependsOn': []}) -%}
+      {{ {
+        'bomFormat': 'CycloneDX',
+        'specVersion': '1.6',
+        'serialNumber': 'urn:uuid:' ~ ((r.host ~ '/' ~ r.instance.name ~ '/' ~ r.generated_at) | to_uuid),
+        'version': 1,
+        'metadata': {
+          'timestamp': r.generated_at,
+          'tools': {'components': [{'type': 'application', 'group': 'middleware_automation.wildfly', 'name': 'wildfly_crypto_assessment'}]},
+          'component': {'type': 'application', 'bom-ref': server_ref,
+            'name': r.instance.server.product_name | default('WildFly', true),
+            'version': r.instance.server.product_version | default('unknown', true),
+            'properties': [
+              {'name': prefix ~ 'host', 'value': r.host},
+              {'name': prefix ~ 'instance', 'value': r.instance.name},
+              {'name': prefix ~ 'home', 'value': r.instance.home}]},
+          'properties': [
+            {'name': prefix ~ 'schema_version', 'value': r.schema_version},
+            {'name': prefix ~ 'quantum_readiness', 'value': r.summary.quantum_readiness},
+            {'name': prefix ~ 'findings_total', 'value': r.summary.findings_total | string},
+            {'name': prefix ~ 'findings_hardenable', 'value': r.summary.by_status.hardenable | string},
+            {'name': prefix ~ 'findings_blocked_upstream', 'value': r.summary.by_status.blocked_upstream | string},
+            {'name': prefix ~ 'crypto_policy', 'value': r.platform.crypto_policy | string},
+            {'name': prefix ~ 'fips_enabled', 'value': r.platform.fips_enabled | string | lower}]},
+        'components': components,
+        'dependencies': dependencies } }}

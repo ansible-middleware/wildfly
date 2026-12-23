@@ -1,0 +1,120 @@
+---
+# JDK crypto configuration. java.home comes from (in order): the role variable, the
+# running server, the systemd environment file written by wildfly_systemd, the PATH.
+- name: "Read systemd environment file: {{ wildfly_crypto_assessment_sysconfig_file }}"
+  ansible.builtin.slurp:
+    src: "{{ wildfly_crypto_assessment_sysconfig_file }}"
+  register: wildfly_crypto_assessment_sysconfig
+  failed_when: false
+  become: "{{ wildfly_crypto_assessment_requires_become }}"
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Resolve java from PATH"
+  ansible.builtin.shell: |
+    set -o pipefail
+    readlink -f "$(command -v java)" | sed 's|/bin/java$||'
+  args:
+    executable: /bin/bash
+  register: wildfly_crypto_assessment_path_java
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Determine JAVA_HOME and JVM options"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_sysconfig_content: >-
+      {{ (wildfly_crypto_assessment_sysconfig.content | default('') | b64decode) if wildfly_crypto_assessment_sysconfig.content is defined else '' }}
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Select JAVA_HOME"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_jdk_home: >-
+      {{ wildfly_crypto_assessment_java_home
+      if wildfly_crypto_assessment_java_home | length > 0 else
+      wildfly_crypto_assessment_runtime_properties['java.home']
+      if wildfly_crypto_assessment_runtime_properties['java.home'] is defined else
+      (wildfly_crypto_assessment_sysconfig_content | regex_findall('(?m)^JAVA_HOME=\s*(\S+)\s*$') | first | default('', true))
+      if wildfly_crypto_assessment_sysconfig_content is search('(?m)^JAVA_HOME=\s*\S') else
+      wildfly_crypto_assessment_path_java.stdout | default('') | trim }}
+    wildfly_crypto_assessment_java_opts: >-
+      {{ wildfly_crypto_assessment_sysconfig_content | regex_findall('(?m)^JAVA_OPTS=(.*)$') | first | default('', true)
+      | regex_replace('(?i)(password|passwd|secret)=\S+', '\1=****') }}
+    wildfly_crypto_assessment_jdk_home_source: >-
+      {{ 'variable' if wildfly_crypto_assessment_java_home | length > 0 else
+      'running-server' if wildfly_crypto_assessment_runtime_properties['java.home'] is defined else
+      'sysconfig' if wildfly_crypto_assessment_sysconfig_content is search('(?m)^JAVA_HOME=\s*\S') else 'path' }}
+
+- name: "Read effective JDK security settings: {{ wildfly_crypto_assessment_jdk_home }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ wildfly_crypto_assessment_jdk_home }}/bin/java"
+      - -XshowSettings:security
+      - -version
+  register: wildfly_crypto_assessment_jdk_settings
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: wildfly_crypto_assessment_jdk_home | length > 0
+
+- name: "Locate java.security"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ wildfly_crypto_assessment_jdk_home }}/conf/security/java.security"
+    - "{{ wildfly_crypto_assessment_jdk_home }}/lib/security/java.security"
+  register: wildfly_crypto_assessment_java_security_stat
+  when: wildfly_crypto_assessment_jdk_home | length > 0
+
+- name: "Read java.security"
+  ansible.builtin.slurp:
+    src: "{{ (wildfly_crypto_assessment_java_security_stat.results | selectattr('stat', 'defined') | selectattr('stat.exists') | first).stat.path }}"
+  register: wildfly_crypto_assessment_java_security
+  when:
+    - wildfly_crypto_assessment_jdk_home | length > 0
+    - wildfly_crypto_assessment_java_security_stat.results | selectattr('stat', 'defined') | selectattr('stat.exists') | list | length > 0
+
+- name: "Extract JDK inventory"
+  vars:
+    settings: "{{ wildfly_crypto_assessment_jdk_settings.stderr | default('') ~ '\n' ~ wildfly_crypto_assessment_jdk_settings.stdout | default('') }}"
+    settings_available: "{{ 'Security provider static configuration' in settings }}"
+    java_security: >-
+      {{ (wildfly_crypto_assessment_java_security.content | b64decode | regex_replace('\\\n\s*', ' '))
+      if wildfly_crypto_assessment_java_security.content is defined else '' }}
+    version: >-
+      {{ settings | regex_findall('version "([^"]+)"') | first | default('unknown', true) }}
+    pqc_services: "{{ settings | regex_findall(wildfly_crypto_assessment_jdk_pqc_service_pattern) | unique | sort }}"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_jdk:
+      java_home: "{{ wildfly_crypto_assessment_jdk_home }}"
+      java_home_source: "{{ wildfly_crypto_assessment_jdk_home_source }}"
+      version: "{{ wildfly_crypto_assessment_runtime_properties['java.version'] | default(version) }}"
+      vendor: "{{ wildfly_crypto_assessment_runtime_properties['java.vendor'] | default('unknown') }}"
+      major: >-
+        {{ (version.split('.')[1] if version is match('^1\.') else version.split('.')[0] | regex_replace('[^0-9].*$', '')) | int(default=0) }}
+      java_security_file: >-
+        {{ (wildfly_crypto_assessment_java_security_stat.results | default([]) | selectattr('stat', 'defined')
+        | selectattr('stat.exists') | map(attribute='stat.path') | list + ['']) | first }}
+      security_settings_available: "{{ settings_available }}"
+      providers: >-
+        {{ (settings | regex_findall('Provider name: (\S+)')) if settings_available
+        else (java_security | regex_findall('(?m)^security\.provider\.\d+=\s*(\S+)')) }}
+      use_system_crypto_policy: "{{ java_security is search('(?m)^security\\.useSystemPropertiesFile\\s*=\\s*true') }}"
+      tls_enabled_protocols: >-
+        {{ (settings | regex_findall('(?s)Enabled Protocols:\n(.*?)\n\s*\n') | first | default('', true)).splitlines()
+        | map('trim') | reject('equalto', '') | list }}
+      tls_enabled_cipher_suites: >-
+        {{ (settings | regex_findall('(?s)Enabled Cipher Suites:\n(.*?)\n\s*\n') | first | default('', true)).splitlines()
+        | map('trim') | reject('equalto', '') | list }}
+      tls_disabled_algorithms: >-
+        {{ ((settings | regex_findall('(?ms)^\s+jdk\.tls\.disabledAlgorithms=\n(.*?)(?=^\s{8}\S|\Z)') | first | default('', true))
+        if settings_available else
+        (java_security | regex_findall('(?m)^jdk\.tls\.disabledAlgorithms=(.*)$') | first | default('', true)))
+        | regex_replace('[\n,]+', ',') | split(',') | map('trim') | reject('equalto', '') | list }}
+      named_groups: "{{ wildfly_crypto_assessment_runtime_properties['jdk.tls.namedGroups'] | default('jdk-default') }}"
+      fips_property: "{{ wildfly_crypto_assessment_runtime_properties['com.redhat.fips'] | default('') }}"
+      java_security_override: "{{ wildfly_crypto_assessment_runtime_properties['java.security.properties'] | default('') }}"
+      java_opts: "{{ wildfly_crypto_assessment_java_opts }}"
+      pqc_jca_services: "{{ pqc_services }}"
+      ml_kem_available: "{{ pqc_services | select('search', 'ML-KEM') | list | length > 0 }}"
+      ml_dsa_available: "{{ pqc_services | select('search', 'ML-DSA') | list | length > 0 }}"
+      slh_dsa_available: "{{ pqc_services | select('search', 'SLH-DSA') | list | length > 0 }}"

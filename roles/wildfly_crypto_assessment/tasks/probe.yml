@@ -1,0 +1,86 @@
+---
+# Live TLS handshakes from the target host against each endpoint. The first probe
+# records what a modern client negotiates; the second offers only the hybrid
+# post-quantum group to check whether the server can negotiate ML-KEM.
+# Note: the first handshake against a key-manager configured with
+# generate-self-signed-certificate-host makes WildFly create its demo certificate.
+- name: "Skip probes when openssl is unavailable"
+  ansible.builtin.debug:
+    msg: "openssl is not installed on {{ inventory_hostname }}; TLS handshake probes skipped."
+  when: not wildfly_crypto_assessment_platform.openssl_available
+
+- name: "Probe TLS endpoints and hybrid post-quantum key exchange"
+  when: wildfly_crypto_assessment_platform.openssl_available
+  block:
+    - name: "Compute probe targets"
+      ansible.builtin.set_fact:
+        wildfly_crypto_assessment_probe_targets: >-
+          {%- set out = [] -%}
+          {%- for e in wildfly_crypto_assessment_tls_endpoints if e.port is not none and e.enabled -%}
+          {%- set addr = e.address | default('127.0.0.1', true) -%}
+          {%- set addr = '127.0.0.1' if addr in ['0.0.0.0', '::', '0:0:0:0:0:0:0:0'] else addr -%}
+          {%- set _ = out.append({'name': e.name, 'connect': ('[' ~ addr ~ ']' if ':' in addr else addr) ~ ':' ~ e.port}) -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: "Handshake with default client settings"
+      ansible.builtin.shell: >-
+        timeout {{ wildfly_crypto_assessment_probe_timeout }}
+        openssl s_client -connect {{ item.connect | quote }} -servername localhost </dev/null 2>&1
+      loop: "{{ wildfly_crypto_assessment_probe_targets }}"
+      loop_control:
+        label: "{{ item.name }} ({{ item.connect }})"
+      register: wildfly_crypto_assessment_probe_default
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Handshake offering only {{ wildfly_crypto_assessment_probe_hybrid_group }}"
+      ansible.builtin.shell: >-
+        timeout {{ wildfly_crypto_assessment_probe_timeout }}
+        openssl s_client -connect {{ item.connect | quote }} -servername localhost -tls1_3
+        -groups {{ wildfly_crypto_assessment_probe_hybrid_group | quote }} </dev/null 2>&1
+      loop: "{{ wildfly_crypto_assessment_probe_targets }}"
+      loop_control:
+        label: "{{ item.name }} ({{ item.connect }})"
+      register: wildfly_crypto_assessment_probe_hybrid
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: wildfly_crypto_assessment_platform.openssl_ml_kem
+
+    - name: "Merge probe results into endpoints"
+      ansible.builtin.set_fact:
+        wildfly_crypto_assessment_tls_endpoints: >-
+          {%- set out = [] -%}
+          {%- set hybrid_results = wildfly_crypto_assessment_probe_hybrid.results | default([]) -%}
+          {%- for e in wildfly_crypto_assessment_tls_endpoints -%}
+          {%- set d = (wildfly_crypto_assessment_probe_default.results | selectattr('item.name', 'eq', e.name) | list + [{}]) | first -%}
+          {%- set h = (hybrid_results | selectattr('item', 'defined') | selectattr('item.name', 'eq', e.name) | list + [{}]) | first -%}
+          {%- set dout = d.stdout | default('') -%}
+          {%- set hout = h.stdout | default('') -%}
+          {%- set proto = dout | regex_findall('New, (TLSv[0-9.]+|SSLv[0-9]), Cipher is') | first | default('', true) -%}
+          {%- if proto == '' -%}
+          {%- set proto = dout | regex_findall('Protocol\s*:\s*(TLSv[0-9.]+|SSLv[0-9])') | first | default('', true) -%}
+          {%- endif -%}
+          {%- set cipher = dout | regex_findall('Cipher is (\S+)') | first | default('', true) -%}
+          {%- set group = dout | regex_findall('Negotiated TLS1.3 group: (\S+)') | first | default('', true) -%}
+          {%- if group in ['', '<NULL>'] -%}
+          {%- set group = dout | regex_findall('(?:Server|Peer) Temp Key: ([^,\n]+)') | first | default('', true) -%}
+          {%- endif -%}
+          {%- set hgroup = hout | regex_findall('Negotiated TLS1.3 group: (\S+)') | first | default('', true) -%}
+          {%- set probe = {
+                'performed': d.item is defined,
+                'success': cipher not in ['', '(NONE)', '0000'],
+                'protocol': proto,
+                'cipher': cipher,
+                'key_exchange_group': group | trim,
+                'server_key_bits': dout | regex_findall('Server public key is (\d+) bit') | first | default(0, true) | int,
+                'peer_signature_type': dout | regex_findall('Peer signature type: (\S+)') | first | default('', true),
+                'error': '' if cipher not in ['', '(NONE)', '0000'] else (dout | regex_findall('(?m)^.*(?:error|errno|refused|timed out).*$') | first | default('no handshake', true) | truncate(200)),
+                'hybrid_tested': h.item is defined and h.skipped is not defined,
+                'hybrid_group_offered': wildfly_crypto_assessment_probe_hybrid_group,
+                'hybrid_accepted': hgroup | lower == wildfly_crypto_assessment_probe_hybrid_group | lower } -%}
+          {%- set _ = out.append(e | combine({'probe': probe})) -%}
+          {%- endfor -%}
+          {{ out }}

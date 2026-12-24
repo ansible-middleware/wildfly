@@ -40,6 +40,7 @@ Plugins and modules within a collection may be tested with only specific Ansible
 * [wildfly_firewalld](https://github.com/ansible-middleware/wildfly/blob/main/roles/wildfly_firewalld/README.md): install and configure the firewalld service
 * [wildfly_migration](https://github.com/ansible-middleware/wildfly/blob/main/roles/wildfly_migration/README.md): this role encapsulate the WildFly migration tool to allow using it as part of a playbook
 * [wildfly_subs](https://github.com/ansible-middleware/wildfly/blob/main/roles/wildfly_subs/README.md): set up JBoss EAP (Red Hat product based on WildFly) using RPM
+* [wildfly_crypto_assessment](https://github.com/ansible-middleware/wildfly/blob/main/roles/wildfly_crypto_assessment/README.md): read-only cryptographic inventory and post-quantum readiness report
 <!--end roles_paths -->
 
 ### Installing the collection

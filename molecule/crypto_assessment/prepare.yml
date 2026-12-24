@@ -1,0 +1,83 @@
+---
+- name: "Import shared prepare"
+  ansible.builtin.import_playbook: ../prepare.yml
+
+- name: "Install WildFly and start it as a service"
+  ansible.builtin.import_playbook: ../../playbooks/playbook.yml
+
+- name: "Create a known crypto baseline for the assessment"
+  hosts: all
+  gather_facts: true
+  vars_files:
+    - ../../playbooks/vars/vars.yml
+    - vars.yml
+  tasks:
+    - name: "Ensure openssl is installed for TLS probes (RHEL 9+)"
+      ansible.builtin.dnf:
+        name: openssl
+        state: present
+      become: "{{ wildfly_requires_become | default(true) }}"
+      when: ansible_facts['distribution_major_version'] != '8'
+
+    - name: "Ensure openssl is installed for TLS probes (RHEL 8)"
+      ansible.builtin.command: dnf install -y openssl
+      become: "{{ wildfly_requires_become | default(true) }}"
+      changed_when: false
+      when: ansible_facts['distribution_major_version'] == '8'
+
+    - name: "Generate an ECDSA P-384 PKCS12 key store"
+      ansible.builtin.command:
+        argv:
+          - "/etc/alternatives/jre_{{ wildfly_java_version }}/bin/keytool"
+          - -genkeypair
+          - -alias
+          - hardened
+          - -keyalg
+          - EC
+          - -groupname
+          - secp384r1
+          - -sigalg
+          - SHA384withECDSA
+          - -dname
+          - CN=hardened.example.com
+          - -validity
+          - '365'
+          - -storetype
+          - PKCS12
+          - -keystore
+          - "{{ crypto_assessment_config_dir }}/hardened.p12"
+          - -storepass
+          - "{{ crypto_assessment_store_password }}"
+        creates: "{{ crypto_assessment_config_dir }}/hardened.p12"
+      become: "{{ wildfly_requires_become | default(true) }}"
+
+    - name: "Set key store ownership"
+      ansible.builtin.file:
+        path: "{{ crypto_assessment_config_dir }}/hardened.p12"
+        owner: "{{ wildfly_user }}"
+        group: "{{ wildfly_group }}"
+        mode: '0640'
+      become: "{{ wildfly_requires_become | default(true) }}"
+
+    - name: "Add a TLS 1.3 only HTTPS listener and two remote datasources"
+      ansible.builtin.include_role:
+        name: wildfly_utils
+        tasks_from: jboss_cli.yml
+      vars:
+        wildfly_utils_jboss_home: "{{ crypto_assessment_home }}"
+        wildfly_utils_jboss_cli_query: "'{{ item }}'"
+        wildfly_utils_jboss_cli_timeout: 60
+      loop:
+        - /subsystem=elytron/key-store=hardenedKS:add(path=hardened.p12,relative-to=jboss.server.config.dir,type=PKCS12,credential-reference={clear-text={{ crypto_assessment_store_password }}})
+        - /subsystem=elytron/key-manager=hardenedKM:add(key-store=hardenedKS,credential-reference={clear-text={{ crypto_assessment_store_password }}})
+        - /subsystem=elytron/server-ssl-context=hardenedSSC:add(key-manager=hardenedKM,protocols=[TLSv1.3],cipher-suite-names=TLS_AES_256_GCM_SHA384)
+        - /socket-binding-group=standard-sockets/socket-binding=https-hardened:add(port=8444)
+        - /subsystem=undertow/server=default-server/https-listener=https-hardened:add(socket-binding=https-hardened,ssl-context=hardenedSSC)
+        - /subsystem=datasources/data-source=RemoteTlsDS:add(jndi-name=java:jboss/datasources/RemoteTlsDS,driver-name=h2,connection-url="jdbc:postgresql://db.example.com:5432/app?sslmode=verify-full",user-name=app,enabled=false)
+        - /subsystem=datasources/data-source=RemotePlainDS:add(jndi-name=java:jboss/datasources/RemotePlainDS,driver-name=h2,connection-url="jdbc:postgresql://db.example.com:5432/app",user-name=app,enabled=false)
+        - reload
+
+    - name: "Wait for the new HTTPS listener"
+      ansible.builtin.wait_for:
+        port: 8444
+        timeout: 60

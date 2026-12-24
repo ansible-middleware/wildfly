@@ -1,0 +1,28 @@
+---
+galaxy_info:
+  role_name: wildfly_crypto_assessment
+  namespace: middleware_automation
+  author: Ranabir Chakraborty
+  description: Read-only cryptographic inventory and post-quantum readiness assessment of WildFly / JBoss EAP
+  company: Red Hat, Inc.
+
+  license: GPL-2.0-only
+
+  min_ansible_version: "2.16"
+
+  platforms:
+    - name: EL
+      versions:
+        - "8"
+        - "9"
+        - "10"
+
+  galaxy_tags:
+    - java
+    - jboss
+    - wildfly
+    - security
+    - tls
+    - crypto
+    - pqc
+    - assessment

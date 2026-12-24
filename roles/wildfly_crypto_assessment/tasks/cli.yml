@@ -1,0 +1,51 @@
+---
+# Runs a list of read-only management operations in a single jboss-cli JVM.
+# Input:  wildfly_crypto_assessment_cli_batch    - list of { key: <id>, cmd: <cli operation> }
+# Output: wildfly_crypto_assessment_cli_results  - dict mapping each key to its parsed JSON response
+#
+# Commands are fed through stdin (--file=/dev/stdin) so nothing is written on the
+# target host. jboss-cli stops at the first failing operation, so callers must only
+# include operations on resource types known to exist.
+- name: "Run read-only management operations: {{ wildfly_crypto_assessment_cli_batch_name }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ wildfly_crypto_assessment_home }}/bin/jboss-cli.sh"
+      - --connect
+      - "--controller={{ wildfly_crypto_assessment_jboss_cli_controller_host }}:{{ wildfly_crypto_assessment_controller_port }}"
+      - "--timeout={{ (wildfly_crypto_assessment_jboss_cli_timeout | int) * 1000 }}"
+      - --output-json
+      - --file=/dev/stdin
+    stdin: "{{ wildfly_crypto_assessment_cli_batch | map(attribute='cmd') | join('\n') }}"
+  register: wildfly_crypto_assessment_cli_raw
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  become: "{{ wildfly_crypto_assessment_requires_become }}"
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Parse management operation responses: {{ wildfly_crypto_assessment_cli_batch_name }}"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_cli_docs: >-
+      {{ ('[' ~ (wildfly_crypto_assessment_cli_raw.stdout | regex_search('(?ms)^\{.*^\}') | default('', true)
+      | regex_replace('(?m)^\}\n\{', '},{')) ~ ']') | from_json }}
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Verify every operation returned a response: {{ wildfly_crypto_assessment_cli_batch_name }}"
+  ansible.builtin.assert:
+    that:
+      - wildfly_crypto_assessment_cli_docs | length == wildfly_crypto_assessment_cli_batch | length
+      - wildfly_crypto_assessment_cli_docs | selectattr('outcome', 'ne', 'success') | list | length == 0
+    quiet: true
+    fail_msg: >-
+      Expected {{ wildfly_crypto_assessment_cli_batch | length }} successful responses from jboss-cli,
+      got {{ wildfly_crypto_assessment_cli_docs | length }}
+      ({{ wildfly_crypto_assessment_cli_docs | selectattr('outcome', 'ne', 'success')
+      | map(attribute='failure-description', default='') | list }}).
+      jboss-cli rc={{ wildfly_crypto_assessment_cli_raw.rc | default('n/a') }}
+      {{ wildfly_crypto_assessment_cli_raw.stderr | default('') | regex_replace('(?m)^.*VM warning.*$', '') | trim | truncate(500) }}
+
+- name: "Index responses by key: {{ wildfly_crypto_assessment_cli_batch_name }}"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_cli_results: >-
+      {{ dict(wildfly_crypto_assessment_cli_batch | map(attribute='key') | zip(wildfly_crypto_assessment_cli_docs)) }}
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"

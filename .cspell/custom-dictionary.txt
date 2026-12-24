@@ -99,3 +99,22 @@ gpgkey
 # Miscellaneous
 overrideable
 rootperm
+
+# Crypto assessment (wildfly_crypto_assessment)
+ASYM
+changeit
+CNSA
+cnsa
+endmacro
+hsqldb
+keyalg
+keytool
+mbean
+MLKEM
+mlkem
+sameas
+sigalg
+WFCA
+Xshow
+chacha
+CHACHA

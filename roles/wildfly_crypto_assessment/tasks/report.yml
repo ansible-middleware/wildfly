@@ -1,0 +1,60 @@
+---
+# Reports are written on the controller. They are assessment artifacts, not managed
+# state, so these tasks never report "changed" and also run in check mode.
+- name: "Compute report file names"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_report_basename: >-
+      {{ wildfly_crypto_assessment_report_dir }}/{{ inventory_hostname }}-{{ wildfly_crypto_assessment_instance_name }}-crypto-assessment
+    wildfly_crypto_assessment_report_files: []
+
+- name: "Ensure report directory exists: {{ wildfly_crypto_assessment_report_dir }}"
+  ansible.builtin.file:
+    path: "{{ wildfly_crypto_assessment_report_dir }}"
+    state: directory
+    mode: '0750'
+  delegate_to: localhost
+  run_once: true
+  become: false
+  changed_when: false
+  check_mode: false
+
+- name: "Write JSON inventory"
+  ansible.builtin.copy:
+    content: "{{ wildfly_crypto_assessment_report | to_nice_json(indent=2) }}\n"
+    dest: "{{ wildfly_crypto_assessment_report_basename }}.json"
+    mode: '0640'
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false
+  when: "'json' in wildfly_crypto_assessment_report_formats"
+
+- name: "Write readiness report"
+  ansible.builtin.template:
+    src: report.md.j2
+    dest: "{{ wildfly_crypto_assessment_report_basename }}.md"
+    mode: '0640'
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false
+  when: "'markdown' in wildfly_crypto_assessment_report_formats"
+
+- name: "Write CycloneDX CBOM"
+  ansible.builtin.copy:
+    content: "{{ wildfly_crypto_assessment_cbom | to_nice_json(indent=2) }}\n"
+    dest: "{{ wildfly_crypto_assessment_report_basename }}.cdx.json"
+    mode: '0640'
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false
+  when: "'cbom' in wildfly_crypto_assessment_report_formats"
+
+- name: "Record report files"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_report_files: >-
+      {{ wildfly_crypto_assessment_report_formats
+      | map('regex_replace', '^markdown$', 'md')
+      | map('regex_replace', '^cbom$', 'cdx.json')
+      | map('regex_replace', '^', wildfly_crypto_assessment_report_basename ~ '.') | list }}

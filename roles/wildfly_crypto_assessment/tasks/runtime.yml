@@ -1,0 +1,328 @@
+---
+# Reads the live management model. Batches are split so that every operation only
+# targets resource types that the previous batch proved to exist (EAP 7.4 to WildFly 4x).
+- name: "Discover server model"
+  ansible.builtin.include_tasks: cli.yml
+  vars:
+    wildfly_crypto_assessment_cli_batch_name: discovery
+    wildfly_crypto_assessment_cli_batch:
+      - { key: server, cmd: ':read-resource(attributes-only=true,include-runtime=true)' }
+      - { key: subsystems, cmd: ':read-children-names(child-type=subsystem)' }
+      - { key: mgmt_types, cmd: '/core-service=management:read-children-types' }
+      - { key: mgmt_interfaces, cmd: '/core-service=management/management-interface=*:read-resource' }
+      - { key: bindings, cmd: '/socket-binding-group=*/socket-binding=*:read-resource(include-runtime=true)' }
+      - { key: outbound, cmd: '/socket-binding-group=*/remote-destination-outbound-socket-binding=*:read-resource' }
+      - { key: sysprops, cmd: '/core-service=platform-mbean/type=runtime:read-attribute(name=system-properties)' }
+
+- name: "Store discovery results"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_discovery: "{{ wildfly_crypto_assessment_cli_results }}"
+    wildfly_crypto_assessment_subsystems: "{{ wildfly_crypto_assessment_cli_results.subsystems.result | default([]) }}"
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Discover Elytron resource types"
+  ansible.builtin.include_tasks: cli.yml
+  vars:
+    wildfly_crypto_assessment_cli_batch_name: elytron-types
+    wildfly_crypto_assessment_cli_batch:
+      - { key: elytron_types, cmd: '/subsystem=elytron:read-children-types' }
+  when: "'elytron' in wildfly_crypto_assessment_subsystems"
+
+- name: "Store Elytron resource types"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_elytron_types: >-
+      {{ wildfly_crypto_assessment_cli_results.elytron_types.result | default([])
+      if 'elytron' in wildfly_crypto_assessment_subsystems else [] }}
+
+- name: "Build detail operations"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_detail_batch: >-
+      {%- set s = wildfly_crypto_assessment_subsystems -%}
+      {%- set et = wildfly_crypto_assessment_elytron_types -%}
+      {%- set ops = [] -%}
+      {%- if 'elytron' in s -%}
+      {%- set _ = ops.append({'key': 'final_providers', 'cmd': '/subsystem=elytron:read-attribute(name=final-providers)'}) -%}
+      {%- for t in ['key-store', 'key-manager', 'trust-manager', 'server-ssl-context', 'client-ssl-context',
+                    'provider-loader', 'aggregate-providers', 'credential-store', 'secret-key-credential-store'] -%}
+      {%- if t in et -%}
+      {%- set _ = ops.append({'key': 'elytron_' ~ t, 'cmd': '/subsystem=elytron/' ~ t ~ '=*:read-resource(include-runtime=true)'}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- if 'undertow' in s -%}
+      {%- set _ = ops.append({'key': 'https_listeners', 'cmd': '/subsystem=undertow/server=*/https-listener=*:read-resource'}) -%}
+      {%- endif -%}
+      {%- if 'security-realm' in (wildfly_crypto_assessment_discovery.mgmt_types.result | default([])) -%}
+      {%- set _ = ops.append({'key': 'legacy_realms', 'cmd': '/core-service=management/security-realm=*/server-identity=ssl:read-resource'}) -%}
+      {%- endif -%}
+      {%- if 'datasources' in s -%}
+      {%- set _ = ops.append({'key': 'datasources', 'cmd': '/subsystem=datasources/data-source=*:read-attribute(name=connection-url)'}) -%}
+      {%- set _ = ops.append({'key': 'xa_datasources', 'cmd': '/subsystem=datasources/xa-data-source=*/xa-datasource-properties=*:read-resource'}) -%}
+      {%- endif -%}
+      {%- if 'modcluster' in s -%}
+      {%- set _ = ops.append({'key': 'modcluster', 'cmd': '/subsystem=modcluster/proxy=*:read-resource'}) -%}
+      {%- endif -%}
+      {%- if 'jgroups' in s -%}
+      {%- set _ = ops.append({'key': 'jgroups', 'cmd': '/subsystem=jgroups/stack=*:read-resource(recursive=true)'}) -%}
+      {%- endif -%}
+      {%- if 'messaging-activemq' in s -%}
+      {%- for t in ['remote-connector', 'http-connector', 'remote-acceptor', 'http-acceptor'] -%}
+      {%- set _ = ops.append({'key': 'messaging_' ~ t, 'cmd': '/subsystem=messaging-activemq/server=*/' ~ t ~ '=*:read-resource'}) -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- if 'elytron-oidc-client' in s -%}
+      {%- set _ = ops.append({'key': 'oidc_providers', 'cmd': '/subsystem=elytron-oidc-client/provider=*:read-resource'}) -%}
+      {%- set _ = ops.append({'key': 'oidc_deployments', 'cmd': '/subsystem=elytron-oidc-client/secure-deployment=*:read-resource'}) -%}
+      {%- endif -%}
+      {%- if 'remoting' in s -%}
+      {%- set _ = ops.append({'key': 'remoting_outbound', 'cmd': '/subsystem=remoting/remote-outbound-connection=*:read-resource'}) -%}
+      {%- endif -%}
+      {{ ops }}
+
+- name: "Read security, listener and outbound connection configuration"
+  ansible.builtin.include_tasks: cli.yml
+  vars:
+    wildfly_crypto_assessment_cli_batch_name: details
+    wildfly_crypto_assessment_cli_batch: "{{ wildfly_crypto_assessment_detail_batch }}"
+  when: wildfly_crypto_assessment_detail_batch | length > 0
+
+- name: "Store detail results"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_details: "{{ wildfly_crypto_assessment_cli_results if wildfly_crypto_assessment_detail_batch | length > 0 else {} }}"
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Extract server, socket binding and Elytron inventory"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_server:
+      product_name: "{{ wildfly_crypto_assessment_discovery.server.result['product-name'] | default('WildFly', true) }}"
+      product_version: "{{ wildfly_crypto_assessment_discovery.server.result['product-version'] | default('unknown', true) }}"
+      release_version: "{{ wildfly_crypto_assessment_discovery.server.result['release-version'] | default('unknown', true) }}"
+      server_state: "{{ wildfly_crypto_assessment_discovery.server.result['server-state'] | default('unknown', true) }}"
+      running_mode: "{{ wildfly_crypto_assessment_discovery.server.result['running-mode'] | default('unknown', true) }}"
+    wildfly_crypto_assessment_runtime_properties: >-
+      {{ wildfly_crypto_assessment_discovery.sysprops.result | default({}, true)
+      | dict2items | selectattr('key', 'match', '^(java\.(home|version|vendor|specification\.version|security\.properties)|jdk\.tls\..*|com\.redhat\.fips|javax\.net\.debug)$')
+      | items2dict }}
+    wildfly_crypto_assessment_bindings: >-
+      {%- set out = {} -%}
+      {%- for i in wildfly_crypto_assessment_discovery.bindings.result | default([]) -%}
+      {%- set a = i.address | combine -%}
+      {%- set _ = out.update({a['socket-binding']: {
+            'port': i.result['bound-port'] | default(none),
+            'address': i.result['bound-address'] | default(none),
+            'bound': i.result['bound'] | default(false)}}) -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_outbound_bindings: >-
+      {%- set out = [] -%}
+      {%- for i in wildfly_crypto_assessment_discovery.outbound.result | default([]) -%}
+      {%- set a = i.address | combine -%}
+      {%- set _ = out.append({'name': a['remote-destination-outbound-socket-binding'],
+            'host': i.result.host | default('') | string, 'port': i.result.port | default('') | string}) -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_keystores: >-
+      {%- set out = [] -%}
+      {%- for i in wildfly_crypto_assessment_details['elytron_key-store'].result | default([]) -%}
+      {%- set r = i.result -%}
+      {%- set cred = r['credential-reference'] | default({}, true) -%}
+      {%- set _ = out.append({'name': (i.address | combine)['key-store'],
+            'type': r.type | default('unknown', true) | string,
+            'path': r.path | default('', true) | string,
+            'relative_to': r['relative-to'] | default('', true) | string,
+            'state': r.state | default('unknown', true),
+            'size': r.size | default(0, true),
+            'provider': (r['loaded-provider'] | default({}, true)).name | default('', true),
+            'password_in_clear_text': cred['clear-text'] is defined and cred['clear-text'] is not none,
+            'credential_store': cred.store | default('', true)}) -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_key_managers: >-
+      {%- set out = [] -%}
+      {%- for i in wildfly_crypto_assessment_details['elytron_key-manager'].result | default([]) -%}
+      {%- set _ = out.append({'name': (i.address | combine)['key-manager'],
+            'key_store': i.result['key-store'] | default('', true),
+            'algorithm': i.result.algorithm | default('', true),
+            'generate_self_signed_certificate_host': i.result['generate-self-signed-certificate-host'] | default('', true)}) -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_trust_managers: >-
+      {%- set out = [] -%}
+      {%- for i in wildfly_crypto_assessment_details['elytron_trust-manager'].result | default([]) -%}
+      {%- set _ = out.append({'name': (i.address | combine)['trust-manager'],
+            'key_store': i.result['key-store'] | default('', true),
+            'algorithm': i.result.algorithm | default('', true)}) -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_ssl_contexts: >-
+      {%- set out = [] -%}
+      {%- for kind in ['server', 'client'] -%}
+      {%- for i in wildfly_crypto_assessment_details['elytron_' ~ kind ~ '-ssl-context'].result | default([]) -%}
+      {%- set r = i.result -%}
+      {%- set sessions = [] -%}
+      {%- for sid, sess in (r['ssl-session'] | default({}, true)).items() -%}
+      {%- set _ = sessions.append({'protocol': sess.protocol | default(''), 'cipher_suite': sess['cipher-suite'] | default(''),
+            'peer_host': sess['peer-host'] | default('')}) -%}
+      {%- endfor -%}
+      {%- set _ = out.append({'name': (i.address | combine)[kind ~ '-ssl-context'], 'kind': kind,
+            'key_manager': r['key-manager'] | default('', true),
+            'trust_manager': r['trust-manager'] | default('', true),
+            'protocols': r.protocols | default([], true),
+            'cipher_suite_filter': r['cipher-suite-filter'] | default('', true),
+            'cipher_suite_names': r['cipher-suite-names'] | default('', true),
+            'need_client_auth': r['need-client-auth'] | default(false, true),
+            'providers': r.providers | default('', true),
+            'sessions': sessions}) -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_legacy_realms: >-
+      {%- set out = [] -%}
+      {%- for i in wildfly_crypto_assessment_details.legacy_realms.result | default([]) -%}
+      {%- set r = i.result -%}
+      {%- set _ = out.append({'name': (i.address | combine)['security-realm'],
+            'keystore_path': r['keystore-path'] | default('', true),
+            'keystore_provider': r['keystore-provider'] | default('', true),
+            'alias': r.alias | default('', true),
+            'protocol': r.protocol | default('', true),
+            'enabled_protocols': r['enabled-protocols'] | default([], true),
+            'enabled_cipher_suites': r['enabled-cipher-suites'] | default([], true),
+            'generate_self_signed_certificate_host': r['generate-self-signed-certificate-host'] | default('', true)}) -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_providers:
+      final_providers: "{{ wildfly_crypto_assessment_details.final_providers.result | default('', true) }}"
+      provider_loaders: >-
+        {{ wildfly_crypto_assessment_details['elytron_provider-loader'].result | default([])
+        | map(attribute='address') | map('combine') | map(attribute='provider-loader') | list }}
+      credential_stores: >-
+        {{ (wildfly_crypto_assessment_details['elytron_credential-store'].result | default([]))
+        | map(attribute='address') | map('combine') | map(attribute='credential-store') | list }}
+      secret_key_credential_stores: >-
+        {{ (wildfly_crypto_assessment_details['elytron_secret-key-credential-store'].result | default([]))
+        | map(attribute='address') | map('combine') | map(attribute='secret-key-credential-store') | list }}
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Extract TLS endpoints and management interfaces"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_tls_endpoints: >-
+      {%- set out = [] -%}
+      {%- for i in wildfly_crypto_assessment_details.https_listeners.result | default([]) -%}
+      {%- set a = i.address | combine -%}
+      {%- set r = i.result -%}
+      {%- set ctx_name = r['ssl-context'] | default('', true) -%}
+      {%- set ctx = (wildfly_crypto_assessment_ssl_contexts | selectattr('name', 'eq', ctx_name) | selectattr('kind', 'eq', 'server') | list + [{}]) | first -%}
+      {%- set realm_name = r['security-realm'] | default('', true) -%}
+      {%- set realm = (wildfly_crypto_assessment_legacy_realms | selectattr('name', 'eq', realm_name) | list + [{}]) | first -%}
+      {%- set b = wildfly_crypto_assessment_bindings[r['socket-binding']] | default({}) -%}
+      {%- if ctx_name | length > 0 -%}
+      {%- set protocols = ctx.protocols | default([]) -%}
+      {%- set tls13 = (ctx.cipher_suite_names | default('')) | length > 0 and (protocols | length == 0 or 'TLSv1.3' in protocols) -%}
+      {%- else -%}
+      {%- set protocols = (r['enabled-protocols'] | default([], true)) + (realm.enabled_protocols | default([])) -%}
+      {%- set tls13 = 'TLSv1.3' in protocols -%}
+      {%- endif -%}
+      {%- set _ = out.append({'name': 'undertow/' ~ a.server ~ '/' ~ a['https-listener'], 'kind': 'https-listener',
+            'enabled': r.enabled | default(true), 'socket_binding': r['socket-binding'],
+            'address': b.address | default(none), 'port': b.port | default(none),
+            'ssl_context': ctx_name, 'security_realm': realm_name,
+            'protocols': protocols, 'cipher_suite_filter': ctx.cipher_suite_filter | default(''),
+            'cipher_suite_names': ctx.cipher_suite_names | default(''),
+            'enabled_cipher_suites': r['enabled-cipher-suites'] | default('', true),
+            'tls13_configured': tls13, 'source': 'management-model'}) -%}
+      {%- endfor -%}
+      {%- for i in wildfly_crypto_assessment_discovery.mgmt_interfaces.result | default([]) -%}
+      {%- set r = i.result -%}
+      {%- set secure = r['secure-socket-binding'] | default('', true) -%}
+      {%- if secure | length > 0 and (r['ssl-context'] | default('', true) | length > 0 or r['security-realm'] | default('', true) | length > 0) -%}
+      {%- set ctx = (wildfly_crypto_assessment_ssl_contexts | selectattr('name', 'eq', r['ssl-context'] | default('', true)) | list + [{}]) | first -%}
+      {%- set b = wildfly_crypto_assessment_bindings[secure] | default({}) -%}
+      {%- set _ = out.append({'name': 'management/' ~ (i.address | combine)['management-interface'], 'kind': 'management-https',
+            'enabled': true, 'socket_binding': secure, 'address': b.address | default(none), 'port': b.port | default(none),
+            'ssl_context': r['ssl-context'] | default('', true), 'security_realm': r['security-realm'] | default('', true),
+            'protocols': ctx.protocols | default([]), 'cipher_suite_filter': ctx.cipher_suite_filter | default(''),
+            'cipher_suite_names': ctx.cipher_suite_names | default(''), 'enabled_cipher_suites': '',
+            'tls13_configured': (ctx.cipher_suite_names | default('')) | length > 0, 'source': 'management-model'}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- for e in wildfly_crypto_assessment_extra_endpoints -%}
+      {%- set _ = out.append({'name': e.name | default('extra/' ~ e.port), 'kind': 'extra', 'enabled': true, 'socket_binding': '',
+            'address': e.host | default('127.0.0.1'), 'port': e.port, 'ssl_context': '', 'security_realm': '',
+            'protocols': [], 'cipher_suite_filter': '', 'cipher_suite_names': '', 'enabled_cipher_suites': '',
+            'tls13_configured': false, 'source': 'user'}) -%}
+      {%- endfor -%}
+      {{ out }}
+    wildfly_crypto_assessment_management: >-
+      {%- set out = [] -%}
+      {%- for i in wildfly_crypto_assessment_discovery.mgmt_interfaces.result | default([]) -%}
+      {%- set r = i.result -%}
+      {%- set name = (i.address | combine)['management-interface'] -%}
+      {%- set has_tls = (r['ssl-context'] | default('', true) | length > 0 or r['security-realm'] | default('', true) | length > 0)
+            and (name != 'http-interface' or r['secure-socket-binding'] | default('', true) | length > 0) -%}
+      {%- set plain_binding = r['socket-binding'] | default('', true) -%}
+      {%- set _ = out.append({'name': name, 'tls_enabled': has_tls,
+            'ssl_context': r['ssl-context'] | default('', true),
+            'socket_binding': plain_binding, 'secure_socket_binding': r['secure-socket-binding'] | default('', true),
+            'plaintext_port': (wildfly_crypto_assessment_bindings[plain_binding] | default({})).port | default(none),
+            'console_enabled': r['console-enabled'] | default(false)}) -%}
+      {%- endfor -%}
+      {{ out }}
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
+
+- name: "Extract service-to-service traffic paths"
+  ansible.builtin.set_fact:
+    wildfly_crypto_assessment_traffic_paths: >-
+      {%- set out = [] -%}
+      {%- set tls_url = '(?i)(ssl=true|sslmode=(require|verify-ca|verify-full|required|verify_ca|verify_identity)|usessl=true|encrypt=true|\(protocol\s*=\s*tcps\)|^jdbc:[a-z0-9]+:tcps:)' -%}
+      {%- set local_url = '(?i)^jdbc:(h2:(mem|file|~)|derby:memory|hsqldb:mem)' -%}
+      {%- for i in wildfly_crypto_assessment_details.datasources.result | default([]) -%}
+      {%- set url = (i.result.EXPRESSION_VALUE | default('') if i.result is mapping else i.result | default('', true)) | string -%}
+      {%- set tls = 'n/a' if url is match(local_url) else (url is search(tls_url)) -%}
+      {%- set _ = out.append({'type': 'datasource', 'name': (i.address | combine)['data-source'], 'target': url | regex_replace('(?i)(password|pwd)=[^;&]*', '\\1=****'), 'tls': tls, 'detail': ''}) -%}
+      {%- endfor -%}
+      {%- set xa = {} -%}
+      {%- for i in wildfly_crypto_assessment_details.xa_datasources.result | default([]) -%}
+      {%- set a = i.address | combine -%}
+      {%- if a['xa-datasource-properties'] | lower not in ['password', 'pwd'] -%}
+      {%- set _ = xa.update({a['xa-data-source']: (xa[a['xa-data-source']] | default('')) ~ a['xa-datasource-properties'] ~ '=' ~ ((i.result.value.EXPRESSION_VALUE | default('')) if i.result.value is mapping else (i.result.value | default(''))) | string ~ ';'}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- for name, props in xa.items() -%}
+      {%- set _ = out.append({'type': 'xa-datasource', 'name': name, 'target': props, 'tls': props is search(tls_url), 'detail': ''}) -%}
+      {%- endfor -%}
+      {%- for i in wildfly_crypto_assessment_details.modcluster.result | default([]) -%}
+      {%- set _ = out.append({'type': 'modcluster', 'name': (i.address | combine).proxy,
+            'target': (i.result.proxies | default([], true)) | join(','),
+            'tls': (i.result['ssl-context'] | default('', true)) | length > 0, 'detail': i.result['ssl-context'] | default('', true)}) -%}
+      {%- endfor -%}
+      {%- for i in wildfly_crypto_assessment_details.jgroups.result | default([]) -%}
+      {%- set protos = ((i.result.protocol | default({}, true)).keys() | list) + ((i.result['encrypt-protocol'] | default({}, true)).keys() | list) -%}
+      {%- set enc = protos | select('match', '^(SYM_ENCRYPT|ASYM_ENCRYPT|ENCRYPT)$') | list -%}
+      {%- set _ = out.append({'type': 'jgroups', 'name': (i.address | combine).stack, 'target': 'cluster members',
+            'tls': enc | length > 0, 'detail': enc | join(',')}) -%}
+      {%- endfor -%}
+      {%- for t in ['remote-connector', 'http-connector', 'remote-acceptor', 'http-acceptor'] -%}
+      {%- for i in wildfly_crypto_assessment_details['messaging_' ~ t].result | default([]) -%}
+      {%- set p = i.result.params | default({}, true) -%}
+      {%- set tls = (p['ssl-enabled'] | default('false') | string | lower == 'true') or (i.result['ssl-context'] | default('', true) | length > 0) -%}
+      {%- set _ = out.append({'type': 'messaging-' ~ t, 'name': (i.address | combine)[t],
+            'target': i.result['socket-binding'] | default(i.result['endpoint'] | default(''), true) | string, 'tls': tls, 'detail': ''}) -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {%- for kind in ['oidc_providers', 'oidc_deployments'] -%}
+      {%- for i in wildfly_crypto_assessment_details[kind].result | default([]) -%}
+      {%- set url = i.result['provider-url'] | default(i.result['auth-server-url'] | default('', true), true) | string -%}
+      {%- if url | length > 0 -%}
+      {%- set _ = out.append({'type': 'oidc', 'name': (i.address | combine).values() | list | last, 'target': url,
+            'tls': url is match('(?i)^https://'), 'detail': 'ssl-required=' ~ (i.result['ssl-required'] | default('external', true))}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {%- for i in wildfly_crypto_assessment_details.remoting_outbound.result | default([]) -%}
+      {%- set proto = i.result.protocol | default('', true) | string -%}
+      {%- set _ = out.append({'type': 'remoting', 'name': (i.address | combine)['remote-outbound-connection'],
+            'target': i.result['outbound-socket-binding-ref'] | default('', true),
+            'tls': ('https' in proto) if proto | length > 0 else 'unknown', 'detail': proto}) -%}
+      {%- endfor -%}
+      {{ out }}
+  no_log: "{{ wildfly_crypto_assessment_no_log }}"
